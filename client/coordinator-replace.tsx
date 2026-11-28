@@ -13,14 +13,15 @@ import { explainEmptyRoute } from "./route-options";
 
 type Props = {
   theme: Theme; coordinator: string; data: Operations | null; loading: boolean; disabled?: boolean;
+  openPicker?: boolean;
   reload: () => void; onReplaced: () => void; onClose?: () => void; extraAction?: (replacing: boolean) => ReactNode; footer?: ReactNode;
 };
 
 // Replace the coordinator, optionally with a model picked right here: pick, choose a model, confirm.
-export function CoordinatorReplace({ theme, coordinator, data, loading, disabled = false, reload, onReplaced, onClose, extraAction, footer }: Props) {
+export function CoordinatorReplace({ theme, coordinator, data, loading, disabled = false, openPicker = false, reload, onReplaced, onClose, extraAction, footer }: Props) {
   const { t, language, languageReady } = useBoardLanguage();
   const setup = useRpc(setupCoordinator);
-  const [picking, setPicking] = useState(false);
+  const [picking, setPicking] = useState(openPicker);
   const [provider, setProvider] = useState<string>();
   const [picked, setPicked] = useState<RouteChoice | null>(null);
   const [remember, setRemember] = useState(true);
@@ -29,7 +30,7 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
   const live = useRef(true), pending = useRef(false);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
-  useEffect(() => { setConfirm(false); setPicked(null); setPicking(false); setProvider(undefined); setRemember(true); }, [coordinator]);
+  useEffect(() => { setConfirm(false); setPicked(null); setPicking(openPicker); setProvider(undefined); setRemember(true); }, [coordinator, openPicker]);
 
   const c = theme.colors;
   const current = data?.currentCoordinator?.id === coordinator ? data.currentCoordinator : null;

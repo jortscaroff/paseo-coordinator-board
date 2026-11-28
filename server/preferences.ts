@@ -230,7 +230,13 @@ export function setCoordinator(scope: Preferences, id: string | null) {
 }
 
 export class PreferenceStore {
+  private readonly coordinatorListeners = new Set<(scope: Preferences) => void>();
+
   constructor(private readonly path: string) {}
+  onCoordinatorChange(listener: (scope: Preferences) => void) {
+    this.coordinatorListeners.add(listener);
+    return () => { this.coordinatorListeners.delete(listener); };
+  }
   get directory() { return dirname(this.path); }
   read(): Preferences {
     try { return schema.parse(JSON.parse(readFileSync(this.path, "utf8"))); }
@@ -246,6 +252,7 @@ export class PreferenceStore {
   }
   change(edit: (value: Preferences) => void) {
     const value = this.read();
+    const previous = value.coordinator;
     edit(value);
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const temp = this.path + "." + randomUUID();
@@ -253,5 +260,6 @@ export class PreferenceStore {
       writeFileSync(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
       renameSync(temp, this.path);
     } finally { rmSync(temp, { force: true }); }
+    if (value.coordinator !== previous) for (const listener of this.coordinatorListeners) listener(value);
   }
 }

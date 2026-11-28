@@ -46,6 +46,7 @@ import { changeQueueView, changeRequestHistory, confirmChangeRequest, PullChange
 import { pullJudgmentKey } from "./shared/pull-judgments";
 import { operatingDirectories, operatingDirectory } from "./server/operating-folders";
 import { CoordinatorToolStamps, readCoordinatorTools } from "./server/coordinator-tools";
+import { registerCoordinatorWorkspace } from "./server/coordinator-workspace";
 import { coveredSessionIds, decorateReviewWait, reviewWaitThreshold } from "./server/review-wait";
 import { answeredRequests } from "./shared/answered-requests";
 
@@ -63,6 +64,7 @@ export default function contribute(server: PluginServerContext) {
   const notes = new NoteStore(join(dataDir, "notes.json"));
 
   const prefs = new PreferenceStore(join(dataDir, "scope.json"));
+  registerCoordinatorWorkspace(server, prefs);
   const toolStamps = new CoordinatorToolStamps(prefs);
   const reader = new ConversationReader();
   const projectRoots = new ProjectRootReader();
