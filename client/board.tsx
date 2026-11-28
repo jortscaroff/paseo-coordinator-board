@@ -443,6 +443,8 @@ export function BoardView({ snapshot, readiness, theme, layout, hostLabel, hostI
             {snapshot ? t("갱신 실패 · 이전 결과 표시 · 오류 상세", "Refresh failed · Showing last result · Details") : t("조회 실패 · 오류 상세", "Could not load sessions · Details")}
           </Text> : <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{[hostLabel, updatedAt ? (language === "ko" ? `${updatedAt.toLocaleTimeString("ko-KR")} 갱신` : `Updated ${updatedAt.toLocaleTimeString("en-US")}`) : t("세션 조회 중…", "Loading sessions…")].filter(Boolean).join(" · ")}</Text>}
         </View>
+        {!settings && configured && coordinatorId && <Button theme={theme} label={t("코디네이터 실행기 변경", "Change coordinator provider")}
+          expanded={replaceOpen} onPress={() => { if (replaceOpen) setReplaceOpen(false); else startReplace(); }} />}
         {!settings && <Button theme={theme} label={loading ? t("조회 중…", "Refreshing…") : t("새로 고침", "Refresh")} onPress={onRefresh} disabled={loading} />}
         <Button theme={theme} label={settings ? t("보드로 돌아가기", "Back to board") : t("설정", "Settings")} onPress={() => {
           setSettings(!settings); setManage(false); setPickSession(false);

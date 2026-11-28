@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
   operationState,
+  changeProjectConfiguration,
   requestWork,
   setupCoordinator,
   setProviderInclusion,
@@ -22,6 +23,7 @@ import { FactReplyControls } from "./fact-reply-controls";
 import { MergeJudgmentControls } from "./merge-judgment-controls";
 import { CoordinatorPinControls } from "./coordinator-pin";
 import { CoordinatorReplace } from "./coordinator-replace";
+import { ProjectConfigurationPicker } from "./project-configurations";
 import { RetiredCoordinator } from "./retired-coordinator";
 import { RouteEditor, routeName, wrap, type RoutingSave } from "./route-editor";
 import { useBoardLanguage } from "./language";
@@ -52,6 +54,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     includeProvider = useRpc(setProviderInclusion),
     saveWorkerMode = useRpc(setWorkerMode),
     changeUsageRouting = useRpc(setUsageRouting),
+    changeConfiguration = useRpc(changeProjectConfiguration),
     savePolicy = useRpc(updateRouting);
   const [selectedProject, setProject] = useState<string | null>(null);
   const view = settings ? "settings" : configured && !coordinator ? "setup" : null;
@@ -302,13 +305,22 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     <View style={section}>
       <Text accessibilityRole="header" style={heading}>{t("모델 배정", "Model routing")}</Text>
       <Text style={{ color: muted }}>{t("어떤 일에 어떤 모델을 쓰는지 한눈에 보고, 그 줄에서 바로 바꿉니다. 바꾼 내용은 바로 저장되어 다음 배정부터 적용됩니다.", "See which model each kind of work uses and change it on its row. Changes are saved at once and apply from the next assignment.")}</Text>
-      {routingSettings && <RouteEditor key={JSON.stringify(projectId)} data={routingSettings.data} projectId={projectId}
+      {projectId && routingSettings && data?.projectConfigurations && <ProjectConfigurationPicker key={projectId} data={data} projectId={projectId}
+        theme={theme} disabled={settingsDisabled} change={async input => {
+          if (!settingsAreCurrent()) return false;
+          const result = await act(() => changeConfiguration(input),
+            t("모델 설정을 적용했습니다.", "Model configuration activated."), "routing");
+          if (live.current) await refresh(!!result);
+          return !!result?.ok;
+        }} />}
+      {feedbackArea === "routing" && feedback}
+      {routingSettings && <RouteEditor key={JSON.stringify([projectId, projectId && data?.projectConfigurations?.[projectId]?.activeId])}
+        data={routingSettings.data} projectId={projectId}
         theme={theme} busy={settingsDisabled} save={(grade, candidates, expectedRevision) => {
           if (!projectId) return saveRouting({ grade, candidates, expectedRevision });
           if (grade !== "M") return saveRouting({ grade, candidates, expectedRevision, projectId });
           return Promise.resolve({ ok: false, message: t("코디네이터 모델은 보드 설정에서 바꿔 주세요.", "Change the coordinator model in board settings."), revision: null });
         }} />}
-      {feedbackArea === "routing" && feedback}
     </View>
     {configured && coordinator && <CoordinatorReplace theme={theme} coordinator={coordinator} data={data} loading={loading} disabled={busy}
       reload={() => void refresh()} onReplaced={refreshBoard}

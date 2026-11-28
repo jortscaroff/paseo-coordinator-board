@@ -8,10 +8,11 @@ import { boardPhotoMessageId, readSessionPhoto } from "../shared/session-photos"
 import { listSentRequests } from "../shared/sent-requests";
 import { SessionPhotoStore } from "./session-photos";
 import { SentRequestStore } from "./sent-requests";
-import { createHash } from "node:crypto";
-import { askDigest, operationState, requestWork, setProviderInclusion, setWorkerMode, setupCoordinator, updateRouting, workPlacementText } from "../shared/operations";
+import { createHash, randomUUID } from "node:crypto";
+import { askDigest, changeProjectConfiguration, operationState, requestWork, setProviderInclusion, setWorkerMode, setupCoordinator, updateRouting, workPlacementText } from "../shared/operations";
 import { archiveRetiredCoordinator, coordinatorPinSettings, pinCurrentCoordinator, retiredCoordinatorState, setCoordinatorAutoPin } from "../shared/operations";
 import { dispatchInputSchema, dispatchProjectId, includedCatalog, sameRoute, workerGradeSchema, effectiveWorkerMode, projectProviderExclusions, projectRouteOverrides, routingForProject } from "../shared/dispatch";
+import { projectConfigurationLimit, projectConfigurationsFor } from "../shared/dispatch";
 import { placementFields } from "../shared/host-assignment";
 import {
   configForRoute,
@@ -32,6 +33,8 @@ import { sendCoordinatorRequest, digestPrompt, englishDigestPrompt, digestWithFa
 import { PreferenceStore } from "./preferences";
 import { registerDispatchHosts, withAssignmentHost } from "./host-assignment";
 import { WorkerAssignment } from "./worker-assignment";
+
+const routingChanged = "다른 화면에서 배정표가 바뀌었습니다. 새로 고친 뒤 다시 선택하세요. / Routing changed on another screen. Refresh and try again.";
 
 export function createOperations(store: PreferenceStore, operatingRoot: string, facts?: Pick<BoardFacts, "prepareCycle" | "bindMessage">,
   invalidate = () => {}, openCards?: (paseo: PluginHandlerContext["paseo"]) => Promise<OpenCards>) {
@@ -85,10 +88,19 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const routingIds = new Set(routingProjects?.map(project => project.id));
       const catalog = includedCatalog(directory.catalog, scope.excludedProviders);
       const coordinator = resolveRoute("M", scope.routing, catalog, false, scope.usageRouting ? usage : []);
+      const current = settings && scope.coordinator
+        ? (await paseo.agents.ref(scope.coordinator).refresh().catch(() => null))?.agent : null;
       return {
         usage: host && usage ? host.usage : usage, usageRouting:scope.usageRouting,
+        ...(current?.provider && { currentCoordinator: { id: current.id, provider: current.provider, model: current.model ?? null } }),
         ...(routingProjects && { routingProjects, workerModeOverrides: scope.workerModeOverrides, displayUsage: host?.display ?? [],
-          projectRouting: Object.fromEntries(Object.entries(scope.projectRouting).filter(([id]) => routingIds.has(id))),
+          projectRouting: Object.fromEntries(routingProjects.flatMap(({ id }) => {
+            const routes = projectRouteOverrides(scope.projectRouting, id, scope.projectConfigurations);
+            return routes && Object.keys(routes).length ? [[id, routes]] : [];
+          })),
+          projectConfigurations: Object.fromEntries(Object.entries(scope.projectConfigurations)
+            .filter(([id]) => routingIds.has(id))
+            .map(([id, state]) => [id, { activeId: state.activeId, configurations: state.configurations.map(({ id, name }) => ({ id, name })) }])),
           projectExcludedProviders: Object.fromEntries(Object.entries(scope.projectExcludedProviders).filter(([id]) => routingIds.has(id))),
         }),
         providers: directory.providers.map(p => ({ ...p, included: !scope.excludedProviders.includes(p.id) })),
@@ -156,25 +168,57 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       if (projectId && !projectList?.projects.some(p => p.projectId === projectId))
         throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. Project not found on this host.");
       store.change((scope) => {
-        if (scope.routingRevision !== input.expectedRevision)
-          throw new Error("다른 화면에서 배정표가 바뀌었습니다. 새로 고친 뒤 다시 선택하세요.");
+        if (scope.routingRevision !== input.expectedRevision) throw new Error(routingChanged);
         const { grade, candidates } = input;
         if (candidates.length) {
-          const policy = projectId ? routingForProject(scope.routing, scope.projectRouting, projectId) : scope.routing;
+          const policy = projectId ? routingForProject(scope.routing, scope.projectRouting, projectId, scope.projectConfigurations) : scope.routing;
           const projectExclusions = projectProviderExclusions(scope.projectExcludedProviders, projectId);
           validateCandidates(grade, candidates, includedCatalog(catalog, scope.excludedProviders, projectExclusions), policy[grade]);
         }
         if ("projectId" in input) {
           requireManagedProject(scope.projects, input.projectId);
-          const overrides = { ...projectRouteOverrides(scope.projectRouting, input.projectId) };
+          const state = projectConfigurationsFor(scope.projectConfigurations, input.projectId);
+          const active = state?.configurations.find(configuration => configuration.id === state.activeId);
+          const overrides = { ...projectRouteOverrides(scope.projectRouting, input.projectId, scope.projectConfigurations) };
           if (candidates.length) overrides[input.grade] = candidates;
           else delete overrides[input.grade];
-          if (Object.keys(overrides).length) scope.projectRouting = { ...scope.projectRouting, [input.projectId]: overrides };
+          if (active) active.routes = overrides;
+          else if (Object.keys(overrides).length) scope.projectRouting = { ...scope.projectRouting, [input.projectId]: overrides };
           else delete scope.projectRouting[input.projectId];
         } else if (candidates.length) scope.routing[input.grade] = candidates;
         else delete scope.routing[input.grade];
         scope.routingRevision++;
       });
+      return { ok: true };
+    });
+    server.handle(changeProjectConfiguration, async (input, { paseo }) => {
+      const { projectId, expectedRevision } = input;
+      requireManagedProject(store.read().projects, projectId);
+      if (!(await paseo.projects.list()).projects.some(project => project.projectId === projectId))
+        throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
+      store.change(scope => {
+        requireManagedProject(scope.projects, projectId);
+        if (scope.routingRevision !== expectedRevision) throw new Error(routingChanged);
+        const state = projectConfigurationsFor(scope.projectConfigurations, projectId) ?? { activeId: null, configurations: [] };
+        if (input.action === "create") {
+          if (state.configurations.length >= projectConfigurationLimit)
+            throw new Error("이 프로젝트에 설정을 더 추가할 수 없습니다. / This project has reached its configuration limit.");
+          if (state.configurations.some(configuration => configuration.name.toLowerCase() === input.name.toLowerCase()))
+            throw new Error("같은 이름의 설정이 있습니다. / A configuration already has that name.");
+          const existing = projectRouteOverrides(scope.projectRouting, projectId, scope.projectConfigurations);
+          const configuration = { id: randomUUID(), name: input.name, routes: { ...existing } };
+          state.configurations.push(configuration);
+          state.activeId = configuration.id;
+        } else {
+          if (state.activeId === input.id) return;
+          if (input.id && !state.configurations.some(configuration => configuration.id === input.id))
+            throw new Error("이 프로젝트의 설정을 찾을 수 없습니다. / Configuration not found in this project.");
+          state.activeId = input.id;
+        }
+        scope.projectConfigurations = { ...scope.projectConfigurations, [projectId]: state };
+        scope.routingRevision++;
+      });
+      invalidate();
       return { ok: true };
     });
     server.handle(setupCoordinator, async (input, { paseo }) => {
@@ -195,13 +239,15 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           throw new Error("코디네이터 모델 또는 권한 모드가 바뀌었습니다. 설정을 새로 고쳐 주세요.");
       };
       verifyRoute(store.read());
-      const mode = catalog.find(m => m.provider === input.expectedRoute.provider)?.coordinatorMode;
+      const model = catalog.find(m => m.provider === input.expectedRoute.provider && m.model === input.expectedRoute.model);
+      const mode = model?.coordinatorMode;
       if (!mode || (input.expectedModeId !== undefined && input.expectedModeId !== mode.id))
         throw new Error("코디네이터 권한 모드를 확인할 수 없거나 바뀌었습니다. 설정에서 실행기·모델을 새로 고쳐 주세요.");
       const result = await lifecycle.ensure(paseo, {
         expectedCoordinator: input.expectedCoordinator,
         replace: input.replace,
         language: input.language,
+        coordinatorAdapter: model?.coordinatorAdapter,
         config: { ...configForRoute(input.expectedRoute), modeId: mode.id }, verifyRoute,
       });
       if (input.selection !== "default") return result;
@@ -293,7 +339,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const projects = projectList.projects
         .filter((p) => selected(p.projectId))
         .map((p) => {
-          const policy = routingForProject(latest.routing, latest.projectRouting, p.projectId);
+          const policy = routingForProject(latest.routing, latest.projectRouting, p.projectId, latest.projectConfigurations);
           const projectCatalog = includedCatalog(hostCatalog, projectProviderExclusions(latest.projectExcludedProviders, p.projectId));
           const routes = workerGradeSchema.options.map(grade => {
             const route = resolveRoute(grade, policy, projectCatalog, needsHooks, latest.usageRouting ? usage : []);

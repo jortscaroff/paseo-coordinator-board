@@ -21,6 +21,7 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
   const { t, language, languageReady } = useBoardLanguage();
   const setup = useRpc(setupCoordinator);
   const [picking, setPicking] = useState(false);
+  const [provider, setProvider] = useState<string>();
   const [picked, setPicked] = useState<RouteChoice | null>(null);
   const [remember, setRemember] = useState(true);
   const [confirm, setConfirm] = useState(false);
@@ -28,9 +29,12 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
   const live = useRef(true), pending = useRef(false);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
-  useEffect(() => { setConfirm(false); setPicked(null); setPicking(false); setRemember(true); }, [coordinator]);
+  useEffect(() => { setConfirm(false); setPicked(null); setPicking(false); setProvider(undefined); setRemember(true); }, [coordinator]);
 
   const c = theme.colors;
+  const current = data?.currentCoordinator?.id === coordinator ? data.currentCoordinator : null;
+  const providers = data?.providers.filter(p => data.catalog.some(m => m.provider === p.id && m.coordinatorMode)) ?? [];
+  const providerFilter = providers.some(p => p.id === provider) ? provider : undefined;
   const usual = data && resolveRoute("M", data.routing, data.catalog, false, data.usageRouting ? data.usage : undefined);
   const choice = offeredPick(data, picked);
   const target = choice ?? usual;
@@ -66,17 +70,24 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
       <Text accessibilityRole="header" style={{ color: c.foreground, fontWeight: "600", fontSize: 17 }}>{t("운영 세션 교체", "Replace coordinator")}</Text>
       {onClose && <Button theme={theme} label={t("닫기", "Close")} onPress={onClose} />}
     </View>
+    {current && <Text selectable style={{ color: c.foreground }}>{t("현재 코디네이터", "Current coordinator")} · {[current.provider, current.model].filter(Boolean).join(" / ")}</Text>}
     <View style={{ ...wrap, alignItems: "center" }}>
       <Text style={{ color: c.foregroundMuted }}>{t("새 코디네이터를 만들 때 쓸 모델", "Model for the next coordinator")}</Text>
       <Button theme={theme} expanded={picking} disabled={blocked || !data}
-        label={loading ? t("조회 중…", "Loading…") : (picking ? t("모델 목록 닫기", "Close model list") : t("모델 고르기", "Choose model")) + " · " + routeName(target ?? null, t)}
+        label={loading ? t("조회 중…", "Loading…") : (picking ? t("선택 목록 닫기", "Close picker") : t("실행기·모델 고르기", "Choose provider and model")) + " · " + routeName(target ?? null, t)}
         onPress={() => setPicking(!picking)} />
     </View>
     {!loading && target && <Text style={{ color: c.foregroundMuted }}>{mode ? t(`도구 권한 · ${mode.label}`, `Tool permissions · ${mode.label}`)
       : t("권한 모드를 확인할 수 없습니다. 설정에서 실행기·모델을 새로 고쳐 주세요.", "Permission mode unavailable. Refresh providers and models in Settings.")}</Text>}
     {!loading && data && !target && <Text style={{ color: c.foregroundMuted }}>{explainEmptyRoute(data, "M", t)}</Text>}
-    {picking && data && <ModelPicker data={data} grade="M" theme={theme} selected={choice} disabled={blocked}
-      onPick={route => { setPicked(route); setPicking(false); setConfirm(true); setError(""); setNotice(""); }} />}
+    {picking && data && <View style={{ gap: 6 }}>
+      {providers.length > 1 && <View style={wrap}>
+        <Button theme={theme} label={t("모든 실행기", "All providers")} selected={!providerFilter} disabled={blocked} onPress={() => setProvider(undefined)} />
+        {providers.map(p => <Button key={p.id} theme={theme} label={p.label} selected={p.id === providerFilter} disabled={blocked} onPress={() => setProvider(p.id)} />)}
+      </View>}
+      <ModelPicker key={providerFilter ?? "all"} data={data} grade="M" theme={theme} provider={providerFilter} selected={choice} disabled={blocked}
+        onPick={route => { setPicked(route); setPicking(false); setConfirm(true); setError(""); setNotice(""); }} />
+    </View>}
     {choice && data && routeEfforts(data, choice).length > 1 && <View style={{ gap: 6 }}>
       <Text style={{ color: c.foreground }}>{t("추론 강도", "Reasoning effort")}</Text>
       <View style={wrap}>
@@ -88,8 +99,8 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
     {confirm && target && <Text accessibilityLiveRegion="polite" style={{ color: c.foreground }}>
       {t(`교체할 모델 · ${routeName(target, t)}`, `Replacing with ${routeName(target, t)}`)}{mode ? " · " + t(`도구 권한 · ${mode.label}`, `Tool permissions · ${mode.label}`) : ""}{"\n"}
       {t("새 운영 세션이 준비되면 담당자를 바꿉니다. 진행 중인 작업과 결정 카드는 유지됩니다.", "The new session takes over when ready. Current work and decisions stay on the board.")}{"\n"}
-      {t("새 세션은 옛 대화 맥락이 없습니다. 보드가 옛 코디네이터의 최근 기록과 열린 카드를 읽고 이어 가도록 시작 지시를 함께 보냅니다.",
-        "The new session has none of the old conversation. The board sends start instructions with it so it reads the previous coordinator's recent record and open cards and carries on.")}
+      {t("새 세션은 보드에서 이전 코디네이터의 최근 기록과 열린 카드를 읽고 이어 갑니다.",
+        "The new session picks up from the previous coordinator's recent history and open cards on the board.")}
     </Text>}
     {confirm && choice && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <Switch accessibilityRole="switch" accessibilityLabel={rememberLabel} value={remember} disabled={blocked} onValueChange={setRemember}

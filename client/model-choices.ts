@@ -38,10 +38,9 @@ export function modelChoices(data: ModelDirectory, grade: Grade, query: string, 
   for (const model of data.catalog) {
     const title = providers.get(model.provider) ?? model.provider;
     if (search && ![model.provider, title, model.model, model.label].join(" ").toLowerCase().includes(search)) continue;
-    // Judged alone, a provider lacks only a coordinator mode. Among others it may yield the grade to them.
     const disabled = taken.some(route => sameModel(route, model)) ? t("이미 후보에 있음", "Already a candidate")
       : eligibleProvider(grade, model.provider, false, data.catalog) ? null
-        : grade === "M" && !eligibleProvider("M", model.provider, false, [model]) ? t("코디네이터 권한 모드를 확인할 수 없는 실행기", "No verified coordinator mode for this provider")
+        : grade === "M" ? t("코디네이터 권한 모드를 확인할 수 없는 실행기", "No verified coordinator mode for this provider")
           : t("연결된 다른 실행기가 이 등급을 맡는 동안에는 쓰지 않는 실행기", "Not used for this grade while another connected provider covers it");
     const group = groups.get(model.provider) ?? { provider: model.provider, label: title, headroom: providerHeadroom(data.usage, model.provider, now), rows: [] };
     group.rows.push({ provider: model.provider, model: model.model, label: model.model,

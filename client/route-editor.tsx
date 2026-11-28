@@ -44,8 +44,8 @@ export function RouteEditor({ data, projectId, theme, busy, save }: Props) {
   const c = theme.colors;
   const compact = width > 0 && width < 640;
   const overrides = projectId ? projectRouteOverrides(data.projectRouting, projectId) : null;
-  const savedCandidates = (grade: Grade) => overrides
-    ? (grade === "M" ? [] : overrides[grade] ?? [])
+  const savedCandidates = (grade: Grade) => projectId
+    ? (grade === "M" ? [] : overrides?.[grade] ?? [])
     : data.routing[grade] ?? [];
   const resetLabel = projectId ? t("보드 기본값 따르기", "Use board default") : t("추천으로 되돌리기", "Back to recommended");
   const rows = routingOverview(data, t, grade => savedCandidates(grade).length ? resetLabel : null)

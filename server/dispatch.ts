@@ -4,7 +4,7 @@ import { reportingKey } from "../shared/contract";
 import {
   available, dispatchInputSchema, effectiveWorkerMode, includedCatalog, projectProviderExclusions,
   resolveRoute, routingForProject, sameRoute, supportsWorkerHooks,
-  type CatalogModel, type DispatchInput, type ProviderEntry, type ProjectExcludedProviders, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkspaceChoice,
+  type CatalogModel, type DispatchInput, type ProviderEntry, type ProjectConfigurations, type ProjectExcludedProviders, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkspaceChoice,
 } from "../shared/dispatch";
 import { readAccountUsage } from "./usage-routing";
 import { canReceiveBoardInput, readPages } from "./discovery";
@@ -19,6 +19,7 @@ type DispatchScope = {
   projects: string[];
   routing: RoutePolicy;
   projectRouting?: ProjectRouting;
+  projectConfigurations?: ProjectConfigurations;
   projectExcludedProviders?: ProjectExcludedProviders;
   coordinator: string | null;
   excludedProviders: string[];
@@ -27,7 +28,7 @@ type DispatchScope = {
 };
 type Directory = { providers: Omit<ProviderEntry, "included">[]; catalog: CatalogModel[] };
 
-// Only built-in adapters with a known permission contract and a Paseo tool transport.
+// These adapters have a known permission contract and Paseo tool transport.
 // ACP mode names are provider-specific; a custom "agent" or "auto" is not evidence.
 const coordinatorModes = new Map<string, string[]>([
   ["claude", ["auto", "default"]],
@@ -78,11 +79,16 @@ export async function readProviderAvailability(paseo: Pick<Sdk, "providers">) {
   throw new Error("호스트의 실행기 목록을 확인하지 못했습니다. / Could not read the host's provider list.");
 }
 
-export async function readProviderDirectory(paseo: Pick<Sdk, "providers">, cwd?: string, withLabels = false, withCoordinatorModes = false): Promise<Directory> {
-  const [availability, labels] = await Promise.all([
+type ProviderSdk = Pick<Sdk, "providers"> & Partial<Pick<Sdk, "config">>;
+const coordinatorTools = ["read_board_conversation", "plan_board_assignment", "assign_board_worker"];
+
+export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, withLabels = false, withCoordinatorModes = false): Promise<Directory> {
+  const [availability, labels, config] = await Promise.all([
     readProviderAvailability(paseo),
     withLabels ? paseo.providers.snapshot().then(s => new Map(s.entries.map(e => [e.provider, e.label]))).catch(() => null) : null,
+    withCoordinatorModes ? paseo.config?.get().then(result => result.config).catch(() => undefined) : undefined,
   ]);
+  const providerConfig = config?.providers;
   const rows = await Promise.all(availability.map(async ({ provider, available, error }) => {
     const info: Omit<ProviderEntry, "included"> = {
       id: provider, label: labels?.get(provider)?.trim() || provider, available,
@@ -93,9 +99,16 @@ export async function readProviderDirectory(paseo: Pick<Sdk, "providers">, cwd?:
       try {
         const result = await paseo.providers.listModels(provider, cwd ? { cwd } : undefined);
         if (!result.error && Array.isArray(result.models)) {
-          const modes = withCoordinatorModes && (withLabels || coordinatorModes.has(provider)) && result.models.some(m => m.isSelectable !== false)
+          const configured = providerConfig && Object.hasOwn(providerConfig, provider) ? providerConfig[provider] : undefined;
+          const base = configured?.extends;
+          const alias = !coordinatorModes.has(provider) && (base === "codex" || base === "claude") ? base : undefined;
+          const adapter = alias ?? provider;
+          const modes = withCoordinatorModes && (withLabels || coordinatorModes.has(adapter)) && result.models.some(m => m.isSelectable !== false)
             ? await readModes(paseo, provider, cwd) : null;
-          const coordinatorMode = coordinatorModeOf(provider, modes);
+          const toolPolicy = configured?.paseoTools;
+          const hasTools = config?.mcp?.enabled !== false && config?.mcp?.injectIntoAgents !== false
+            && toolPolicy?.enabled !== false && !coordinatorTools.some(name => toolPolicy?.disabledTools?.includes(name));
+          const coordinatorMode = hasTools ? coordinatorModeOf(adapter, modes) : null;
           if (withLabels && withCoordinatorModes) info.workerModes = workerModesOf(provider, modes);
           for (const model of result.models) {
             if (model.isSelectable === false) continue;
@@ -104,6 +117,7 @@ export async function readProviderDirectory(paseo: Pick<Sdk, "providers">, cwd?:
               // Cursor exposes effort variants as selectable model IDs.
               efforts: provider === "cursor" ? [] : (model.thinkingOptions ?? []).map(option => option.id),
               ...(withCoordinatorModes ? { coordinatorMode } : {}),
+              ...(coordinatorMode && alias && { coordinatorAdapter: alias }),
             });
           }
           info.modelCount = models.length;
@@ -118,7 +132,7 @@ export async function readProviderDirectory(paseo: Pick<Sdk, "providers">, cwd?:
   return { providers: rows.map(row => row.info), catalog: rows.flatMap(row => row.models) };
 }
 
-export async function readCatalog(paseo: Pick<Sdk, "providers">, cwd?: string, withCoordinatorModes = false) {
+export async function readCatalog(paseo: ProviderSdk, cwd?: string, withCoordinatorModes = false) {
   const directory = await readProviderDirectory(paseo, cwd, false, withCoordinatorModes);
   const available = directory.providers.filter(p => p.available);
   if (available.length && available.every(p => p.status === "error"))
@@ -193,7 +207,7 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces" | 
     return {
       workerModeOverrides: state.workerModeOverrides ?? {},
       coordinator: state.coordinator,
-      routing: routingForProject(state.routing, state.projectRouting, input.projectId),
+      routing: routingForProject(state.routing, state.projectRouting, input.projectId, state.projectConfigurations),
       excluded: [...state.excludedProviders, ...projectProviderExclusions(state.projectExcludedProviders, input.projectId)],
       usageRouting: state.usageRouting !== false,
     };

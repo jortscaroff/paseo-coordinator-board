@@ -288,9 +288,10 @@ test("models a grade cannot use, and models already listed, are dimmed with the 
   const twice = routingRow(directory({ routing: { C: [opus, { ...opus, effort: "xhigh" }] } }), "C");
   expect(new Set(twice.candidates.map(candidate => JSON.stringify(candidate.route))).size).toBe(2);
   expect(modelChoices(directory(), "M", "", en).groups.at(-1)!.rows[0].disabled).toContain("coordinator mode");
-  const yielded = modelChoices(directory({ catalog: [model("claude", "claude-opus-5-5"), model("opencode", "open-1", { coordinatorMode: mode("build") })],
+  const selectable = modelChoices(directory({ catalog: [model("claude", "claude-opus-5-5"), model("opencode", "open-1", { coordinatorMode: mode("build") })],
     providers: [provider("claude"), provider("opencode")] }), "M", "");
-  expect(yielded.groups.at(-1)!.rows[0].disabled).toContain("다른 실행기");
+  expect(selectable.groups.find(group => group.provider === "opencode")?.rows[0].disabled).toBeNull();
+  expect(selectable.groups.find(group => group.provider === "claude")?.rows[0].recommended).toBe(true);
   const taken = modelChoices(directory(), "C", "", ko, [sol]);
   expect(taken.groups.find(group => group.provider === "codex")!.rows.map(row => [row.model, row.disabled])).toEqual([["gpt-6-luna", null], ["gpt-6.2-sol", "이미 후보에 있음"]]);
 });

@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { coordinatorOwnerKey, coordinatorStartPrompt, readBootstrapExtra, retiredCoordinator, retiredState, type OpenCards } from "./coordinator-bootstrap";
 import { operatingDirectory } from "./operating-folders";
 import { type Preferences, PreferenceStore, setCoordinator } from "./preferences";
+import { conversationProvider } from "../shared/coordinator-tools";
 
 type Sdk = PluginHandlerContext["paseo"];
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<Sdk["agents"]["ref"]>["refresh"]>>>["agent"];
@@ -11,6 +12,7 @@ type Pending = NonNullable<Preferences["pendingCoordinator"]>;
 type Start = {
   expectedCoordinator: string | null; replace: boolean; config: Pending["config"]; language?: Pending["language"];
   verifyRoute?: (scope: Preferences) => void;
+  coordinatorAdapter?: "claude" | "codex";
 };
 
 const ownerKey = coordinatorOwnerKey;
@@ -21,17 +23,20 @@ function sameConfig(a: Pending["config"], b: Pending["config"]) {
   return a.provider === b.provider && a.thinkingOptionId === b.thinkingOptionId && a.modeId === b.modeId;
 }
 
-function verifyCoordinatorRuntime(agent: Agent, config: Pending["config"]) {
+function supportsCoordinatorTools(capabilities: Agent["capabilities"]) {
+  return capabilities?.supportsToolInvocations === true &&
+    (capabilities.supportsMcpServers === true || capabilities.supportsNativePaseoTools === true);
+}
+
+function verifyCoordinatorRuntime(agent: Agent, config: Pending["config"], adapter: Start["coordinatorAdapter"]) {
+  if (!config.modeId) return;
   const provider = config.provider.split("/", 1)[0];
-  if (provider === "opencode" || provider === "copilot") {
-    const capabilities = agent.capabilities;
-    if (agent.provider !== provider || !config.modeId || config.modeId !== agent.currentModeId ||
-        !capabilities?.supportsToolInvocations || !(capabilities.supportsMcpServers || capabilities.supportsNativePaseoTools) ||
-        (provider === "opencode" && agent.options?.auto_accept !== false)) {
-      throw new Error("새 세션의 코디네이터 도구 지원과 권한 모드를 확인할 수 없습니다. 해당 세션의 설정을 확인해 주세요.");
-    }
-  } else if (config.modeId && agent.currentModeId && agent.currentModeId !== config.modeId) {
-    throw new Error(`새 세션의 권한 모드가 요청한 ${config.modeId}와 다릅니다. 해당 세션에서 권한 모드를 확인한 뒤 다시 시도하세요.`);
+  const implementation = conversationProvider(agent.persistence);
+  if (agent.provider !== provider || config.modeId !== agent.currentModeId ||
+      (adapter && implementation && implementation !== provider && implementation !== adapter) ||
+      !supportsCoordinatorTools(agent.capabilities) ||
+      (provider === "opencode" && agent.options?.auto_accept !== false)) {
+    throw new Error("새 세션의 코디네이터 도구 지원과 권한 모드를 확인할 수 없습니다. 해당 세션의 설정을 확인해 주세요. / Could not verify the new coordinator's tools and permission mode. Check the session settings.");
   }
 }
 const charter = [
@@ -137,7 +142,7 @@ export class CoordinatorLifecycle {
     });
   }
 
-  private async prepare(paseo: Sdk, { expectedCoordinator, replace, config, language = "ko", verifyRoute }: Start) {
+  private async prepare(paseo: Sdk, { expectedCoordinator, replace, config, language = "ko", verifyRoute, coordinatorAdapter }: Start) {
     const scope = this.prefs.read();
     verifyRoute?.(scope);
     if (!scope.projects.length) throw new Error("먼저 관리할 프로젝트를 선택해 주세요.");
@@ -158,7 +163,7 @@ export class CoordinatorLifecycle {
       const previous = (await paseo.agents.ref(prepared.id).refresh())?.agent;
       if (previous?.metadata?.[ownerKey] === true && previous.workspaceId === prepared.workspaceId
           && !previous.archivedAt && previous.status !== "error") {
-        verifyCoordinatorRuntime(previous, config);
+        verifyCoordinatorRuntime(previous, config, coordinatorAdapter);
         this.prefs.change(s => {
           verifyRoute?.(s);
           if (!s.projects.length || s.coordinator !== current || s.pendingCoordinator) throw new Error(stale);
@@ -213,7 +218,15 @@ export class CoordinatorLifecycle {
         || snapshot.workspaceId !== workspace.id || snapshot.metadata?.[ownerKey] !== true) {
       throw new Error("새 코디네이터의 상태와 작업 위치를 확인할 수 없습니다. 기존 지정을 유지합니다.");
     }
-    verifyCoordinatorRuntime(snapshot, config);
+    try {
+      verifyCoordinatorRuntime(snapshot, config, coordinatorAdapter);
+    } catch (error) {
+      // A live candidate that lacks tool support needs a new launch after its provider is fixed.
+      if (snapshot.capabilities && !supportsCoordinatorTools(snapshot.capabilities) && (snapshot.status === "idle" || snapshot.status === "running")) {
+        this.prefs.change(s => { if (s.pendingCoordinator?.id === pending.id) delete s.pendingCoordinator; });
+      }
+      throw error;
+    }
     this.prefs.change(s => {
       requirePending(s);
       setCoordinator(s, pending.id);

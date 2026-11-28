@@ -9,7 +9,7 @@ import { photoDigest } from "../server/reply-photos";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, askDigest, operationState, requestWork, setupCoordinator, setProviderInclusion, setWorkerMode, updateRouting } from "../shared/operations";
+import { MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, askDigest, changeProjectConfiguration, operationState, requestWork, setupCoordinator, setProviderInclusion, setWorkerMode, updateRouting } from "../shared/operations";
 import { coordinatorPinSettings, pinCurrentCoordinator, setCoordinatorAutoPin } from "../shared/operations";
 import type { DispatchInput } from "../shared/dispatch";
 import { setUsageRouting } from "../shared/usage-routing";
@@ -81,7 +81,9 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
         if (id === coordinator) return {agent: {id, workspaceId, status:"idle", activeTurn:null, pendingPermissions:[]}};
         const existing = sessions.get(id);
         return existing ? {agent: {id, workspaceId: sessionWorkspaces.get(id) ?? workspaceId, provider:existing.config.provider.split("/", 1)[0], options:existing.config.options,
-          capabilities:runtime, currentModeId: existing.config.modeId, status:"idle", pendingPermissions:[], metadata: existing.metadata}} : null;
+          capabilities:runtime, currentModeId: existing.config.modeId, status:"idle", pendingPermissions:[], metadata: existing.metadata,
+          persistence: existing.config.provider.startsWith("alternate-codex/") ? {provider:"alternate-codex", metadata:{provider:"codex"}} : null,
+        }} : null;
       }, send: async (text: string, options: {messageId: string}) => { sent.push({agentId:id, text, messageId:options.messageId}); },
       timeline: { refetch: async () => page(history.visible ? sent.filter(m => m.agentId === id)
         .map(m => ({item: {type: "user_message", messageId: m.messageId, text: m.text}})) : []) } }),
@@ -442,6 +444,39 @@ test("project overrides persist per grade and reset to the latest board defaults
   expect(s.store.read().projectRouting).toEqual({});
 });
 
+test("a project configuration changes preview and new dispatch while preserving the default, other projects and prior receipts", async () => {
+  const s = scenario();
+  s.store.change(scope => {
+    scope.projects.push("other-project");
+    scope.projectRouting = { [projectId]: { C: [route] } };
+  });
+  const change = changeProjectConfiguration;
+  const settings = () => s.call(operationState, {});
+  const original = await settings();
+  await s.call(change, { projectId, action: "create", name: "Fast", expectedRevision: original.revision });
+  const created = await settings();
+  const id = created.projectConfigurations[projectId].activeId;
+  expect(created.projectRouting[projectId].C).toEqual([route]);
+  await s.call(updateRouting, {projectId, grade: "C", candidates: [alternate], expectedRevision: created.revision});
+  const configured = await settings();
+  expect(configured.projectRouting[projectId].C).toEqual([alternate]);
+  const plan = await s.tool("plan_board_assignment", {});
+  expect(plan.projects.find(p => p.id === projectId)?.routes).toContainEqual({grade:"C",route:alternate});
+  expect(plan.projects.find(p => p.id === "other-project")?.routes.find(r => r.grade === "C")?.route).toEqual(route);
+  await expect(s.tool("assign_board_worker", {job})).rejects.toThrow(/미리보기/);
+  const input = {job: {...job, expectedRoute: alternate}};
+  const receipt = await s.tool("assign_board_worker", input);
+  expect(receipt.route).toEqual(alternate);
+  await s.call(change, { projectId, action: "select", id: null, expectedRevision: configured.revision });
+  expect((await settings()).projectRouting[projectId].C).toEqual([route]);
+  await expect(s.call(updateRouting, {projectId, grade:"C", candidates:[], expectedRevision:configured.revision})).rejects.toThrow(/바뀌었습니다/);
+  expect(await s.tool("assign_board_worker", input)).toEqual(receipt);
+  const restored = await settings();
+  await s.call(change, { projectId, action: "select", id, expectedRevision: restored.revision });
+  expect((await settings()).projectRouting[projectId].C).toEqual([alternate]);
+  expect(s.store.read().projectRouting[projectId].C).toEqual([route]);
+});
+
 test("planning and dispatch use the destination project's candidate order and retain retry receipts", async () => {
   const s = scenario();
   const other = "other-project";
@@ -732,11 +767,50 @@ test("OpenCode and Copilot need their actual safe coordinator mode and a tool-ca
     expect(s.store.read().coordinator).toBe(coordinator);
     s.runtime.supportsMcpServers = true;
     const created = await s.call(setupCoordinator,input);
-    expect(s.sessions.size).toBe(1);
+    expect(s.sessions.size).toBe(2);
     expect(s.store.read().coordinator).toBe(created.sessionId);
     expect(s.sessions.get(created.sessionId)?.config.modeId).toBe(modeId);
     if (provider === "opencode") expect(s.sessions.get(created.sessionId)?.config.options).toEqual({auto_accept:false});
   }
+});
+
+test("explicit coordinator replacement supports a Codex alias alongside native Codex", async () => {
+  const s = scenario();
+  s.activity.providers = ["codex", "alternate-codex", "unknown"];
+  const sdk = { ...s.paseo, config: { get: async () => ({ config: { providers: { "alternate-codex": { extends: "codex" } } } }) } };
+  const preview = await s.call(operationState, {}, sdk);
+  expect(preview.catalog.find(m => m.provider === "alternate-codex")?.coordinatorMode?.id).toBe("auto-review");
+  expect(preview.catalog.find(m => m.provider === "unknown")?.coordinatorMode).toBeNull();
+  s.runtime.supportsMcpServers = false;
+  const input = { expectedCoordinator: coordinator, expectedRoute: {...alternate, provider: "alternate-codex"},
+    expectedModeId: "auto-review", replace: true, selection: "default" };
+  await expect(s.call(setupCoordinator, input, sdk)).rejects.toThrow(/도구 지원/);
+  expect(s.store.read().coordinator).toBe(coordinator);
+  expect(s.store.read().pendingCoordinator).toBeUndefined();
+  s.runtime.supportsMcpServers = true;
+  const replacement = await s.call(setupCoordinator, input, sdk);
+  expect(s.store.read().coordinator).toBe(replacement.sessionId);
+  expect(s.sessions.get(replacement.sessionId)?.config.provider).toBe("alternate-codex/" + alternate.model);
+  expect(s.store.read().routing.M?.[0]).toEqual(input.expectedRoute);
+  expect(s.sessions.size).toBe(2);
+});
+
+test("coordinator choices require tool injection and an enabled handoff tool", async () => {
+  const s = scenario();
+  s.activity.providers = ["codex", "alternate-codex"];
+  const config = {
+    mcp: { enabled: true, injectIntoAgents: false },
+    providers: { "alternate-codex": { extends: "codex", paseoTools: { disabledTools: ["read_board_conversation"] } } },
+  };
+  const sdk = { ...s.paseo, config: { get: async () => ({ config }) } };
+  const preview = () => s.call(operationState, {}, sdk);
+  expect((await preview()).catalog.every(model => !model.coordinatorMode)).toBe(true);
+  config.mcp.injectIntoAgents = true;
+  expect((await preview()).catalog.filter(model => model.coordinatorMode).map(model => model.provider)).toEqual(["codex"]);
+  s.runtime.supportsMcpServers = false;
+  await expect(s.call(setupCoordinator, {expectedCoordinator:coordinator, expectedRoute:route, replace:true}, sdk))
+    .rejects.toThrow(/도구 지원/);
+  expect(s.store.read().coordinator).toBe(coordinator);
 });
 
 test("M prefers a verified native mode and falls back only when available defaults lack one, never for an unknown agent mode", async () => {

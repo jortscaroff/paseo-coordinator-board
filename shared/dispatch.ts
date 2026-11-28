@@ -31,11 +31,23 @@ export const catalogModelSchema = z.object({
   provider: identifier, model: identifier, label: z.string(),
   efforts: z.array(identifier), isDefault: z.boolean(),
   coordinatorMode: z.object({ id: identifier, label: z.string() }).nullable().optional(),
+  coordinatorAdapter: z.enum(["claude", "codex"]).optional(),
 });
 const candidateList = z.array(routeChoiceSchema).min(1).max(12);
 export const routePolicySchema = z.partialRecord(gradeSchema, candidateList);
 const projectRoutePolicySchema = z.partialRecord(workerGradeSchema, candidateList);
 export const projectRoutingSchema = z.record(dispatchProjectId, projectRoutePolicySchema);
+export const projectConfigurationName = z.string().trim().min(1).max(60);
+export const projectConfigurationId = z.uuid();
+const configurationLabel = z.object({ id: projectConfigurationId, name: projectConfigurationName });
+export const projectConfigurationLimit = 12;
+export const projectConfigurationsSchema = z.record(dispatchProjectId, z.object({
+  activeId: projectConfigurationId.nullable(),
+  configurations: z.array(configurationLabel.extend({ routes: projectRoutePolicySchema })).max(projectConfigurationLimit),
+}));
+export const projectConfigurationLabelsSchema = z.record(dispatchProjectId, z.object({
+  activeId: projectConfigurationId.nullable(), configurations: z.array(configurationLabel),
+}));
 export const projectExcludedProvidersSchema = z.record(dispatchProjectId, z.array(identifier));
 export const workspaceChoiceSchema = z.object({ id: identifier, projectId: dispatchProjectId, title: z.string() });
 export const dispatchInputSchema = z.strictObject({
@@ -53,16 +65,25 @@ export type RouteChoice = z.infer<typeof routeChoiceSchema>;
 export type CatalogModel = z.infer<typeof catalogModelSchema>;
 export type RoutePolicy = z.infer<typeof routePolicySchema>;
 export type ProjectRouting = z.infer<typeof projectRoutingSchema>;
+export type ProjectConfigurations = z.infer<typeof projectConfigurationsSchema>;
 export type ProjectExcludedProviders = z.infer<typeof projectExcludedProvidersSchema>;
 export type WorkspaceChoice = z.infer<typeof workspaceChoiceSchema>;
 export type DispatchInput = z.infer<typeof dispatchInputSchema>;
 
-export function projectRouteOverrides(projectRouting: ProjectRouting | undefined, projectId: string) {
+export function projectConfigurationsFor(configurations: ProjectConfigurations | undefined, projectId: string) {
+  return configurations && Object.hasOwn(configurations, projectId) ? configurations[projectId] : undefined;
+}
+
+export function projectRouteOverrides(projectRouting: ProjectRouting | undefined, projectId: string, configurations?: ProjectConfigurations) {
+  const state = projectConfigurationsFor(configurations, projectId);
+  const active = state?.configurations.find(configuration => configuration.id === state.activeId);
+  if (active) return active.routes;
   return projectRouting && Object.hasOwn(projectRouting, projectId) ? projectRouting[projectId] : undefined;
 }
 
-export function routingForProject(routing: RoutePolicy, projectRouting: ProjectRouting | undefined, projectId: string): RoutePolicy {
-  const overrides = projectRouteOverrides(projectRouting, projectId);
+export function routingForProject(routing: RoutePolicy, projectRouting: ProjectRouting | undefined, projectId: string,
+  configurations?: ProjectConfigurations): RoutePolicy {
+  const overrides = projectRouteOverrides(projectRouting, projectId, configurations);
   return overrides ? { ...routing, ...overrides } : routing;
 }
 
@@ -84,8 +105,7 @@ export function eligibleProvider(grade: Grade, provider: string, needsHooks = fa
     if (!catalog) return primary(provider);
     // Old catalogs omitted mode discovery for Claude Code and Codex.
     const hasMode = (m: CatalogModel) => !!m.coordinatorMode || (m.coordinatorMode === undefined && primary(m.provider));
-    const hasPrimary = catalog.some(m => primary(m.provider) && hasMode(m));
-    return (!hasPrimary || primary(provider)) && catalog.some(m => m.provider === provider && hasMode(m));
+    return catalog.some(m => m.provider === provider && hasMode(m));
   }
   if (grade === "A" || grade === "B") {
     return primary(provider) || (!!catalog && !catalog.some(m => primary(m.provider)));
@@ -133,7 +153,9 @@ export function validateCandidates(grade: Grade, candidates: RouteChoice[], cata
 
 // The models the board tries on its own, best first: the recommendation table, then each remaining provider's default.
 export function recommendedRoutes(grade: Grade, catalog: CatalogModel[], needsHooks = false): RouteChoice[] {
-  const allowed = eligibleCatalog(grade, catalog, needsHooks);
+  const eligible = eligibleCatalog(grade, catalog, needsHooks);
+  const native = grade === "M" ? eligible.filter(model => primary(model.provider)) : [];
+  const allowed = native.length ? native : eligible;
   const choices: RouteChoice[] = [];
   for (const [provider, model, effort] of recommendations[grade]) {
     const match = allowed.find(m => m.provider === provider && m.model === model);

@@ -7,8 +7,9 @@ import { useBoardLanguage } from "./language";
 import { modelChoices, pickedRoute, type ModelDirectory } from "./model-choices";
 
 // Search and pick one model for a grade. Used to replace the coordinator and to add a routing candidate.
-export function ModelPicker({ data, grade, theme, taken, selected, disabled = false, onPick }: {
+export function ModelPicker({ data, grade, theme, taken, selected, provider, disabled = false, onPick }: {
   data: ModelDirectory; grade: Grade; theme: Theme; taken?: readonly RouteChoice[];
+  provider?: string;
   selected?: Pick<RouteChoice, "provider" | "model"> | null; disabled?: boolean; onPick: (route: RouteChoice) => void;
 }) {
   const { t } = useBoardLanguage();
@@ -16,13 +17,16 @@ export function ModelPicker({ data, grade, theme, taken, selected, disabled = fa
   const [limit, setLimit] = useState(8);
   const c = theme.colors;
   const view = modelChoices(data, grade, query, t, taken);
+  const groups = provider ? view.groups.filter(group => group.provider === provider) : view.groups;
+  const count = groups.reduce((total, group) => total + group.rows.length, 0);
+  const hint = view.hint ?? (!count ? t("이 실행기에서 검색 결과가 없습니다.", "No matching models for this provider.") : null);
   let shown = 0;
   return <View style={{ gap: 6 }}>
     <TextInput accessibilityLabel={t("모델 검색", "Search models")} placeholder={t("실행기 또는 모델 검색", "Search providers or models")}
       style={{ color: c.foreground, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0, borderRadius: 6, padding: 8 }}
       placeholderTextColor={c.foregroundMuted} value={query} onChangeText={value => { setQuery(value); setLimit(8); }} />
-    {view.hint && <Text style={{ color: c.foregroundMuted }}>{view.hint}</Text>}
-    {view.groups.map(group => {
+    {hint && <Text style={{ color: c.foregroundMuted }}>{hint}</Text>}
+    {groups.map(group => {
       const rows = group.rows.slice(0, Math.max(0, limit - shown));
       shown += rows.length;
       if (!rows.length) return null;
@@ -56,7 +60,7 @@ export function ModelPicker({ data, grade, theme, taken, selected, disabled = fa
         })}
       </View>;
     })}
-    {view.count > limit && <View style={{ flexDirection: "row" }}><Button theme={theme} label={t("모델 더 보기", "Show more models")} onPress={() => setLimit(limit + 12)} /></View>}
-    {view.unavailable.map(item => <Text key={item.provider} style={{ color: c.foregroundMuted, fontSize: 12, opacity: 0.7 }}>{item.label} · {item.reason}</Text>)}
+    {count > limit && <View style={{ flexDirection: "row" }}><Button theme={theme} label={t("모델 더 보기", "Show more models")} onPress={() => setLimit(limit + 12)} /></View>}
+    {!provider && view.unavailable.map(item => <Text key={item.provider} style={{ color: c.foregroundMuted, fontSize: 12, opacity: 0.7 }}>{item.label} · {item.reason}</Text>)}
   </View>;
 }

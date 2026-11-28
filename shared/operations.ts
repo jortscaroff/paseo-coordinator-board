@@ -5,6 +5,7 @@ import { workImages } from "./work-images";
 import { placementFields, type TaskPlatform } from "./host-assignment";
 export { WORK_IMAGE_MIME_TYPES, MAX_WORK_IMAGES, MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, type WorkImage } from "./work-images";
 import { catalogModelSchema, providerEntrySchema, workerModeProvider, gradeSchema, workerGradeSchema, routeChoiceSchema, routePolicySchema, dispatchProjectId, projectRoutingSchema, projectExcludedProvidersSchema } from "./dispatch";
+import { projectConfigurationId, projectConfigurationLabelsSchema, projectConfigurationName } from "./dispatch";
 
 export const operationState = defineRpc({
   name: "board.operations",
@@ -15,9 +16,11 @@ export const operationState = defineRpc({
     workerModeOverrides: z.record(workerModeProvider, z.string()).optional(),
     usage: z.array(accountUsage).optional(), displayUsage: z.array(accountUsage).optional(), usageRouting: z.boolean().optional(),
     coordinatorMode: z.object({ id: z.string(), label: z.string() }).nullable(),
+    currentCoordinator: z.object({ id: z.string(), provider: z.string(), model: z.string().nullable() }).optional(),
     routing: routePolicySchema,
     routingProjects: z.array(z.object({ id: dispatchProjectId, title: z.string(), path: z.string() })).optional(),
     projectRouting: projectRoutingSchema.optional(),
+    projectConfigurations: projectConfigurationLabelsSchema.optional(),
     projectExcludedProviders: projectExcludedProvidersSchema.optional(),
     revision: z.number().int().nonnegative(),
   }),
@@ -49,6 +52,16 @@ export const updateRouting = defineRpc({
   output: z.object({ ok: z.boolean() }),
 });
 export type RoutingEdit = z.input<typeof updateRouting.input>;
+const configurationEdit = { projectId: dispatchProjectId, expectedRevision: routingEdit.expectedRevision };
+export const changeProjectConfiguration = defineRpc({
+  name: "board.change-project-configuration",
+  input: z.discriminatedUnion("action", [
+    z.strictObject({ ...configurationEdit, action: z.literal("create"), name: projectConfigurationName }),
+    z.strictObject({ ...configurationEdit, action: z.literal("select"), id: projectConfigurationId.nullable() }),
+  ]),
+  output: z.object({ ok: z.boolean() }),
+});
+export type ProjectConfigurationChange = z.input<typeof changeProjectConfiguration.input>;
 export const setupCoordinator = defineRpc({
   name: "board.setup-coordinator",
   input: z.strictObject({
