@@ -19,7 +19,7 @@ function roles(id: string, catalog: CatalogModel[], t: Translate, projectScope: 
   const worker = grades.length === 4 ? "A~D" : grades.join("·");
   const scope = [t(`작업 ${worker}`, `Work ${worker}`)];
   if (!projectScope && eligibleProvider("M", id, false, catalog)) scope.push(t("운영 M", "Coordinator M"));
-  if (eligibleProvider("D", id, true)) scope.push(t("필수 훅", "Required hooks"));
+  if (eligibleProvider("D", id, true, catalog)) scope.push(t("필수 훅", "Required hooks"));
   return scope.join(" / ");
 }
 
@@ -56,8 +56,9 @@ export function ProviderSettings({ providers, catalog, theme, busy, change, over
         <Text selectable style={{ fontSize: 12, color: c.foregroundMuted }}>{provider.id} · {catalogStatus(provider, t)}</Text>
         {(!projectExclusions || isIncluded(provider)) &&
           <Text style={{ fontSize: 12, color: c.foregroundMuted }}>{roles(provider.id, catalog, t, !!projectExclusions)}</Text>}
-        {!projectExclusions && overrides && (provider.workerModes?.length || Object.hasOwn(overrides, provider.id) || recommendedWorkerMode(provider.id)) ? <WorkerPermissions
+        {!projectExclusions && overrides && (provider.workerModes?.length || Object.hasOwn(overrides, provider.id) || recommendedWorkerMode(provider.id, catalog)) ? <WorkerPermissions
           provider={provider.id} modes={provider.workerModes} selected={Object.hasOwn(overrides, provider.id) ? overrides[provider.id] : undefined}
+          recommended={recommendedWorkerMode(provider.id, catalog)}
           theme={theme} busy={busy} save={setMode} /> : null}
         {projectExclusions ? <ProjectProviderInclusion {...{ provider, theme, busy, change }} excluded={projectExclusions.includes(provider.id)} /> :
           !provider.included && <Text style={{ fontSize: 12, color: c.statusWarning }}>
@@ -89,13 +90,13 @@ function ProjectProviderInclusion({ provider, excluded, theme, busy, change }: {
   </>;
 }
 
-function WorkerPermissions({provider, modes, selected, theme, busy, save}: {
-  provider: string; modes: Provider["workerModes"]; selected?: string;
+function WorkerPermissions({provider, modes, selected, recommended, theme, busy, save}: {
+  provider: string; modes: Provider["workerModes"]; selected?: string; recommended?: string;
   theme: Theme; busy: boolean; save: (provider: string, mode: string | null) => void;
 }) {
   const { t } = useBoardLanguage();
   const [open, setOpen] = useState(false);
-  const current = selected ?? recommendedWorkerMode(provider);
+  const current = selected ?? recommended;
   const label = modes?.find(m => m.id === current)?.label ?? current ?? t("실행기 기본", "Provider default");
   return <View style={{ gap: 5 }}>
     <Button theme={theme} label={t(`새 작업 세션 권한 · ${label}`, `New worker permissions · ${label}`)}

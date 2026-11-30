@@ -19,6 +19,7 @@ import { PhotoComposer, usePhotoDraft } from "./photo-composer";
 import { setUsageRouting } from "../shared/usage-routing";
 import { UsageRouting } from "./usage-routing";
 import { ProviderSettings } from "./providers";
+import { AddCodexAccount } from "./codex-accounts";
 import { FactReplyControls } from "./fact-reply-controls";
 import { MergeJudgmentControls } from "./merge-judgment-controls";
 import { CoordinatorPinControls } from "./coordinator-pin";
@@ -260,6 +261,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
         <Text accessibilityRole="header" style={heading}>{t("Paseo 실행기", "Paseo providers")}</Text>
         <Button theme={theme} label={loading ? t("실행기 조회 중…", "Loading providers\u2026") : t("실행기·모델 새로 고침", "Refresh providers and models")} disabled={!readScope || settingsDisabled} onPress={() => void refresh()} />
       </View>
+      {!projectId && data && <AddCodexAccount theme={theme} disabled={busy} onAdded={() => refresh()} />}
       {!readScope && <Text style={{ color: muted }}>{t("프로젝트 목록을 확인하고 있습니다.", "Waiting for the managed project list.")}</Text>}
       {routingSettings && <Text style={{ color: muted }}>{!canEditProviders
         ? t("이 호스트에서는 보드 기본값에서 실행기 설정을 바꿀 수 있습니다.", "To change providers on this host, select Board defaults.")

@@ -12,12 +12,13 @@ export const routeChoiceSchema = z.object({
   effort: identifier.nullable(),
 });
 export const workerModeProvider = identifier.refine(id => !["__proto__", "constructor", "prototype"].includes(id));
-export function recommendedWorkerMode(provider: string): string | undefined {
-  if (provider === "claude") return "auto";
-  if (provider === "codex") return "auto-review";
+export function recommendedWorkerMode(provider: string, catalog?: readonly CatalogModel[]): string | undefined {
+  const adapter = workerAdapterFor(provider, catalog);
+  if (adapter === "claude") return "auto";
+  if (adapter === "codex") return "auto-review";
 }
-export function effectiveWorkerMode(provider: string, overrides?: Record<string, string | undefined>): string | undefined {
-  return overrides && Object.hasOwn(overrides, provider) ? overrides[provider] : recommendedWorkerMode(provider);
+export function effectiveWorkerMode(provider: string, overrides?: Record<string, string | undefined>, catalog?: readonly CatalogModel[]): string | undefined {
+  return overrides && Object.hasOwn(overrides, provider) ? overrides[provider] : recommendedWorkerMode(provider, catalog);
 }
 export const workerModeOption = z.object({ id: identifier, label: z.string() });
 export const providerEntrySchema = z.object({
@@ -32,6 +33,8 @@ export const catalogModelSchema = z.object({
   efforts: z.array(identifier), isDefault: z.boolean(),
   coordinatorMode: z.object({ id: identifier, label: z.string() }).nullable().optional(),
   coordinatorAdapter: z.enum(["claude", "codex"]).optional(),
+  workerAdapter: z.enum(["claude", "codex"]).optional(),
+  codexAccountIds: z.array(identifier).optional(),
 });
 const candidateList = z.array(routeChoiceSchema).min(1).max(12);
 export const routePolicySchema = z.partialRecord(gradeSchema, candidateList);
@@ -127,16 +130,20 @@ export function projectProviderExclusions(exclusions: ProjectExcludedProviders |
   return exclusions && projectId && Object.hasOwn(exclusions, projectId) ? exclusions[projectId] : [];
 }
 
-function primary(provider: string) {
+function primary(provider: string): provider is "claude" | "codex" {
   return provider === "claude" || provider === "codex";
 }
 
-export function supportsWorkerHooks(provider: string) {
-  return primary(provider);
+function workerAdapterFor(provider: string, catalog?: readonly CatalogModel[]) {
+  return primary(provider) ? provider : catalog?.find(model => model.provider === provider)?.workerAdapter;
+}
+
+export function supportsWorkerHooks(provider: string, catalog?: readonly CatalogModel[]) {
+  return workerAdapterFor(provider, catalog) !== undefined;
 }
 
 export function eligibleProvider(grade: Grade, provider: string, needsHooks = false, catalog?: readonly CatalogModel[]) {
-  if (needsHooks && !supportsWorkerHooks(provider)) return false;
+  if (needsHooks && !supportsWorkerHooks(provider, catalog)) return false;
   if (grade === "M") {
     if (!catalog) return primary(provider);
     // Old catalogs omitted mode discovery for Claude Code and Codex.
@@ -144,7 +151,7 @@ export function eligibleProvider(grade: Grade, provider: string, needsHooks = fa
     return catalog.some(m => m.provider === provider && hasMode(m));
   }
   if (grade === "A" || grade === "B") {
-    return primary(provider) || (!!catalog && !catalog.some(m => primary(m.provider)));
+    return supportsWorkerHooks(provider, catalog) || (!!catalog && !catalog.some(m => primary(m.provider) || m.workerAdapter));
   }
   if (grade === "C" && provider === "grok") {
     return !!catalog && !catalog.some(m => m.provider !== "grok");
@@ -219,7 +226,14 @@ export function resolveRoute(grade: Grade, policy: RoutePolicy, catalog: Catalog
   const overrides = policy[grade];
   if (overrides) {
     const allowed = eligibleCatalog(grade, catalog, needsHooks);
-    return overrides.find(choice => available(choice, allowed)) ?? null;
+    for (const choice of overrides) {
+      if (available(choice, allowed)) return choice;
+      if (catalog.some(model => model.provider === choice.provider)) continue;
+      const alternate = allowed.find(model => model.codexAccountIds?.includes(choice.provider)
+        && model.model === choice.model && (choice.effort === null || model.efforts.includes(choice.effort)));
+      if (alternate) return { ...choice, provider: alternate.provider };
+    }
+    return null;
   }
   return preferCapacity(recommendedRoutes(grade, catalog, needsHooks),usage);
 }

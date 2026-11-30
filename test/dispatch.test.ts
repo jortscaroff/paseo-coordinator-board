@@ -294,3 +294,23 @@ test("the board's own candidates are listed best first, and the first one is wha
   assert.deepEqual(recommendedRoutes("D", []), []);
   assert.deepEqual(recommendedRoutes("C", [models[0]]), [gemini]);
 });
+
+test("saved Codex routes follow an enabled account at each grade and keep the model and effort", () => {
+  const second: RouteChoice = { ...sol, provider: "codex2" };
+  const account = { ...models[1], codexAccountIds: ["codex", "codex2"],
+    coordinatorMode: { id: "auto-review", label: "Auto review" } };
+  const alternate = { ...account, provider: second.provider, workerAdapter: "codex" as const };
+  const gateway = { ...models[1], provider: "gateway" };
+  for (const grade of ["A", "B", "C", "D", "M"] as const) {
+    assert.deepEqual(resolveRoute(grade, { [grade]: [sol] }, [alternate, gateway], true), second);
+    assert.deepEqual(resolveRoute(grade, { [grade]: [second] }, [account, gateway], true), sol);
+    assert.deepEqual(resolveRoute(grade, { [grade]: [sol] }, [account, alternate]), sol);
+    assert.deepEqual(resolveRoute(grade, { [grade]: [second] }, [account, alternate]), second);
+    assert.equal(resolveRoute(grade, { [grade]: [sol] }, [gateway]), null);
+    assert.equal(resolveRoute(grade, { [grade]: [sol] }, [{ ...alternate, efforts: ["low"] }]), null);
+    assert.equal(resolveRoute(grade, { [grade]: [sol] }, [{ ...alternate, model: "different-model" }]), null);
+  }
+  assert.deepEqual(resolveRoute("C", { C: [sol, gemini] }, [alternate, models[0]]), second);
+  assert.deepEqual(resolveRoute("C", { C: [sol, gemini] }, [gateway, models[0]]), gemini);
+  assert.equal(resolveRoute("M", { M: [sol] }, [{ ...alternate, coordinatorMode: null }]), null);
+});

@@ -25,6 +25,7 @@ import { closeQuestionByPerson, ledgerQuestionsBySession, recordDisplay, saveSca
 import { trackedReviewTool } from "./server/tracked-review";
 import { attachCoordinatorTools } from "./server/coordinator";
 import { createOperations } from "./server/operations";
+import { registerCodexAccounts } from "./server/codex-accounts";
 import { hostVisibility } from "./shared/hosts";
 import { decorateDecision, DecisionSender } from "./server/decisions";
 import { applyDoneNotes } from "./server/session-decisions";
@@ -61,6 +62,7 @@ export default function contribute(server: PluginServerContext) {
   const staleHours = reviewWaitThreshold(server);
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const dataDir = join(home, "plugin-data", "coordinator-board");
+  const stopCodexSignIns = registerCodexAccounts(server, home);
   const notes = new NoteStore(join(dataDir, "notes.json"));
 
   const prefs = new PreferenceStore(join(dataDir, "scope.json"));
@@ -645,5 +647,5 @@ export default function contribute(server: PluginServerContext) {
   const reviewContext = async () => ({ thresholdHours: await staleHours(),
     covered: coveredSessionIds(tracked.read(new Set(prefs.read().projects), [], { items: [], projects: [] }).items) });
   const removeCoordinator = attachCoordinatorTools(server, prefs, reader, [...operations.tools, facts.tool, trackedReviewTool(prefs, tracked, prs, reader, invalidateCount), judgePullTool(prefs, prs, invalidateCount, undefined, {hints:(selected, id) => tracked.ownerHints(selected, id)})], toolStamps, reviewContext);
-  return () => { removeMergeTurn(); removeMergePermission(); removeReplyClose(); removeReplyArchive(); removeCoordinator(); removeReport(); };
+  return () => { stopCodexSignIns(); removeMergeTurn(); removeMergePermission(); removeReplyClose(); removeReplyArchive(); removeCoordinator(); removeReport(); };
 }

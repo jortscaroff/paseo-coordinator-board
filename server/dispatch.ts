@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { reportingKey } from "../shared/contract";
 import {
@@ -81,15 +82,36 @@ export async function readProviderAvailability(paseo: Pick<Sdk, "providers">) {
 
 type ProviderSdk = Pick<Sdk, "providers"> & Partial<Pick<Sdk, "config">>;
 const coordinatorTools = ["read_board_conversation", "plan_board_assignment", "assign_board_worker"];
+const codexEnvironment = z.object({
+  CODEX_HOME: z.string().optional(),
+  OPENAI_BASE_URL: z.string().optional(),
+  OPENAI_API_KEY: z.string().optional(),
+});
+type ProviderConfig = NonNullable<Awaited<ReturnType<Sdk["config"]["get"]>>["config"]["providers"]>[string];
+
+function hasCustomModels(config?: ProviderConfig) {
+  return [config?.models, config?.additionalModels].some(models => Array.isArray(models) && models.length > 0);
+}
+
+function isCodexAccount(id: string, config?: ProviderConfig) {
+  if (hasCustomModels(config)) return false;
+  const env = codexEnvironment.safeParse(config?.env ?? {});
+  if (!env.success || env.data.OPENAI_BASE_URL || env.data.OPENAI_API_KEY) return false;
+  return id === "codex" || (config?.extends === "codex" && !!env.data.CODEX_HOME);
+}
 
 export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, withLabels = false, withCoordinatorModes = false): Promise<Directory> {
   const [availability, labels, config] = await Promise.all([
     readProviderAvailability(paseo),
     withLabels ? paseo.providers.snapshot().then(s => new Map(s.entries.map(e => [e.provider, e.label]))).catch(() => null) : null,
-    withCoordinatorModes ? paseo.config?.get().then(result => result.config).catch(() => undefined) : undefined,
+    Promise.resolve().then(async () => (await paseo.config?.get())?.config).catch(() => undefined),
   ]);
   const providerConfig = config?.providers;
+  const codexAccountIds = [...new Set(["codex", ...Object.keys(providerConfig ?? {})])]
+    .filter(id => isCodexAccount(id, providerConfig?.[id]));
   const rows = await Promise.all(availability.map(async ({ provider, available, error }) => {
+    const configured = providerConfig && Object.hasOwn(providerConfig, provider) ? providerConfig[provider] : undefined;
+    available = available && configured?.enabled !== false;
     const info: Omit<ProviderEntry, "included"> = {
       id: provider, label: labels?.get(provider)?.trim() || provider, available,
       status: available ? "error" : "unavailable", modelCount: null,
@@ -99,9 +121,9 @@ export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, wi
       try {
         const result = await paseo.providers.listModels(provider, cwd ? { cwd } : undefined);
         if (!result.error && Array.isArray(result.models)) {
-          const configured = providerConfig && Object.hasOwn(providerConfig, provider) ? providerConfig[provider] : undefined;
           const base = configured?.extends;
           const alias = !coordinatorModes.has(provider) && (base === "codex" || base === "claude") ? base : undefined;
+          const workerAdapter = hasCustomModels(configured) ? undefined : alias;
           const adapter = alias ?? provider;
           const modes = withCoordinatorModes && (withLabels || coordinatorModes.has(adapter)) && result.models.some(m => m.isSelectable !== false)
             ? await readModes(paseo, provider, cwd) : null;
@@ -118,6 +140,8 @@ export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, wi
               efforts: provider === "cursor" ? [] : (model.thinkingOptions ?? []).map(option => option.id),
               ...(withCoordinatorModes ? { coordinatorMode } : {}),
               ...(coordinatorMode && alias && { coordinatorAdapter: alias }),
+              ...(workerAdapter && { workerAdapter }),
+              ...(codexAccountIds.includes(provider) && { codexAccountIds }),
             });
           }
           info.modelCount = models.length;
@@ -208,13 +232,13 @@ function validateCoordinatorRoute(route: RouteChoice, catalog: CatalogModel[], e
     throw new Error("보드 배정에서 제외한 실행기입니다. 활성화된 실행기를 선택해 주세요. / This route uses an excluded provider. Choose an enabled provider.");
   if (!available(route, catalog))
     throw new Error("대상 호스트에서 실행기·모델·추론 강도를 확인할 수 없습니다. / This provider, model or reasoning effort is unavailable in the destination catalog.");
-  if (needsHooks && !supportsWorkerHooks(route.provider))
+  if (needsHooks && !supportsWorkerHooks(route.provider, catalog))
     throw new Error("이 실행기는 작업에 필요한 네이티브 훅을 지원하지 않습니다. / This provider does not support the native hooks required for this task.");
   if (!modeId)
     throw new Error("설정에서 이 실행기의 작업 권한 모드를 선택해 주세요. / Choose a worker permission mode for this provider in Settings.");
 }
 
-export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces" | "providers">, request: DispatchInput,
+export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> & ProviderSdk, request: DispatchInput,
   getScope: () => DispatchScope, placement?: WorkerTarget) {
   const input = dispatchInputSchema.parse(request);
   const scopeForProject = () => {
@@ -272,18 +296,18 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces" | 
   } else {
     const checkUsage = usesBoardUsage(initial);
     const provider = route.provider;
-    modeId = effectiveWorkerMode(provider, initial.workerModeOverrides);
     const [catalog, usage, tiers] = await Promise.all([
       readCatalog(paseo, target.workspaceDirectory),
       checkUsage ? readAccountUsage(paseo) : [],
       initial.workerSpeed ? readWorkerSpeedTiers(paseo, route, target.workspaceDirectory) : null,
-      modeId ? requireWorkerMode(paseo, provider, modeId, target.workspaceDirectory) : undefined,
     ]);
+    modeId = effectiveWorkerMode(provider, initial.workerModeOverrides, catalog);
+    if (modeId) await requireWorkerMode(paseo, provider, modeId, target.workspaceDirectory);
     if (tiers && initial.workerSpeed) serviceTier = tiers[initial.workerSpeed] ?? "default";
     const state = scopeForProject();
     if (state.workerSpeed !== initial.workerSpeed)
       throw new Error("작업 속도 설정이 바뀌었습니다. 미리보기를 다시 확인해 주세요. / Worker speed settings changed. Preview the assignment again.");
-    if (modeId !== effectiveWorkerMode(provider, state.workerModeOverrides))
+    if (modeId !== effectiveWorkerMode(provider, state.workerModeOverrides, catalog))
       throw new Error("작업 권한 설정이 바뀌었습니다. 미리보기를 다시 확인해 주세요. / Worker permission settings changed. Preview the assignment again.");
     if (routeSource === "coordinator") {
       validateCoordinatorRoute(route, catalog, state.excluded, input.needsHooks, modeId);

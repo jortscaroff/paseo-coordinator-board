@@ -380,7 +380,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           const projectCatalog = includedCatalog(hostCatalog, projectProviderExclusions(latest.projectExcludedProviders, p.projectId));
           const routes = workerGradeSchema.options.map(grade => {
             const route = resolveRoute(grade, policy, projectCatalog, needsHooks, latest.usageRouting ? usage : []);
-            const expectedModeId = route ? effectiveWorkerMode(route.provider, latest.workerModeOverrides) : undefined;
+            const expectedModeId = route ? effectiveWorkerMode(route.provider, latest.workerModeOverrides, projectCatalog) : undefined;
             return { grade, route, expectedModeId };
           });
           return { id: p.projectId, title: p.projectCustomName || p.projectDisplayName, path: p.projectRootPath, routes };
