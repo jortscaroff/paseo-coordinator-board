@@ -1,7 +1,7 @@
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
-import { projectConfigurationLimit } from "../shared/dispatch";
+import { projectConfigurationLimit, type WorkerSpeed } from "../shared/dispatch";
 import type { Operations, ProjectConfigurationChange } from "../shared/operations";
 import { Button, type Theme } from "./controls";
 import { useBoardLanguage } from "./language";
@@ -20,6 +20,12 @@ export function ProjectConfigurationPicker({ data, projectId, theme, disabled, c
   const full = (state?.configurations.length ?? 0) >= projectConfigurationLimit;
   const input = { projectId, expectedRevision: data.revision };
   const name = draft?.trim() ?? "";
+  const speedChoices: { speed: WorkerSpeed | null; label: string }[] = [
+    { speed: null, label: t("실행기 기본값", "Provider default") },
+    { speed: "default", label: t("보통", "Normal") },
+    { speed: "fast", label: "Fast" },
+    { speed: "ultrafast", label: "Ultrafast" },
+  ];
   async function save() {
     if (!name || disabled) return;
     if (await change({ ...input, action: "create", name })) setDraft(null);
@@ -42,5 +48,17 @@ export function ProjectConfigurationPicker({ data, projectId, theme, disabled, c
         <Button theme={theme} label={t("취소", "Cancel")} disabled={disabled} onPress={() => setDraft(null)} />
       </View>
     </View>}
+    <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("작업 속도", "Worker speed")}</Text>
+    <View style={wrap}>
+      {speedChoices.map(({ speed, label }) => {
+        const selected = speed === (state?.workerSpeed ?? null);
+        return <Button key={speed ?? "inherit"} theme={theme} label={label} selected={selected} disabled={disabled}
+          onPress={() => { if (!selected) void change({ ...input, action: "set-speed", speed }); }} />;
+      })}
+    </View>
+    <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t(
+      "새 작업의 첫 요청부터 적용됩니다. 선택한 속도가 없는 모델은 보통 속도로 시작합니다.",
+      "Applies from the first turn for new workers with a Speed control. Models that lack the selected tier start at Normal.",
+    )}</Text>
   </View>;
 }

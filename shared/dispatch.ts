@@ -39,14 +39,18 @@ const projectRoutePolicySchema = z.partialRecord(workerGradeSchema, candidateLis
 export const projectRoutingSchema = z.record(dispatchProjectId, projectRoutePolicySchema);
 export const projectConfigurationName = z.string().trim().min(1).max(60);
 export const projectConfigurationId = z.uuid();
+export const workerSpeedSchema = z.enum(["default", "fast", "ultrafast"]);
 const configurationLabel = z.object({ id: projectConfigurationId, name: projectConfigurationName });
 export const projectConfigurationLimit = 12;
 export const projectConfigurationsSchema = z.record(dispatchProjectId, z.object({
   activeId: projectConfigurationId.nullable(),
-  configurations: z.array(configurationLabel.extend({ routes: projectRoutePolicySchema })).max(projectConfigurationLimit),
+  defaultWorkerSpeed: workerSpeedSchema.optional(),
+  configurations: z.array(configurationLabel.extend({
+    routes: projectRoutePolicySchema, workerSpeed: workerSpeedSchema.optional(),
+  })).max(projectConfigurationLimit),
 }));
 export const projectConfigurationLabelsSchema = z.record(dispatchProjectId, z.object({
-  activeId: projectConfigurationId.nullable(), configurations: z.array(configurationLabel),
+  activeId: projectConfigurationId.nullable(), configurations: z.array(configurationLabel), workerSpeed: workerSpeedSchema.optional(),
 }));
 export const projectExcludedProvidersSchema = z.record(dispatchProjectId, z.array(identifier));
 export const workspaceChoiceSchema = z.object({ id: identifier, projectId: dispatchProjectId, title: z.string() });
@@ -66,6 +70,7 @@ export type CatalogModel = z.infer<typeof catalogModelSchema>;
 export type RoutePolicy = z.infer<typeof routePolicySchema>;
 export type ProjectRouting = z.infer<typeof projectRoutingSchema>;
 export type ProjectConfigurations = z.infer<typeof projectConfigurationsSchema>;
+export type WorkerSpeed = z.infer<typeof workerSpeedSchema>;
 export type ProjectExcludedProviders = z.infer<typeof projectExcludedProvidersSchema>;
 export type WorkspaceChoice = z.infer<typeof workspaceChoiceSchema>;
 export type DispatchInput = z.infer<typeof dispatchInputSchema>;
@@ -74,9 +79,17 @@ export function projectConfigurationsFor(configurations: ProjectConfigurations |
   return configurations && Object.hasOwn(configurations, projectId) ? configurations[projectId] : undefined;
 }
 
+export function activeProjectConfiguration(state: ProjectConfigurations[string] | undefined) {
+  return state?.configurations.find(configuration => configuration.id === state.activeId);
+}
+
+export function projectWorkerSpeed(state: ProjectConfigurations[string] | undefined) {
+  const active = activeProjectConfiguration(state);
+  return active ? active.workerSpeed : state?.defaultWorkerSpeed;
+}
+
 export function projectRouteOverrides(projectRouting: ProjectRouting | undefined, projectId: string, configurations?: ProjectConfigurations) {
-  const state = projectConfigurationsFor(configurations, projectId);
-  const active = state?.configurations.find(configuration => configuration.id === state.activeId);
+  const active = activeProjectConfiguration(projectConfigurationsFor(configurations, projectId));
   if (active) return active.routes;
   return projectRouting && Object.hasOwn(projectRouting, projectId) ? projectRouting[projectId] : undefined;
 }

@@ -12,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { askDigest, changeProjectConfiguration, operationState, requestWork, setProviderInclusion, setWorkerMode, setupCoordinator, updateRouting, workPlacementText } from "../shared/operations";
 import { archiveRetiredCoordinator, coordinatorPinSettings, pinCurrentCoordinator, retiredCoordinatorState, setCoordinatorAutoPin } from "../shared/operations";
 import { dispatchInputSchema, dispatchProjectId, includedCatalog, sameRoute, workerGradeSchema, effectiveWorkerMode, projectProviderExclusions, projectRouteOverrides, routingForProject } from "../shared/dispatch";
-import { projectConfigurationLimit, projectConfigurationsFor } from "../shared/dispatch";
+import { activeProjectConfiguration, projectConfigurationLimit, projectConfigurationsFor, projectWorkerSpeed, type ProjectConfigurations } from "../shared/dispatch";
 import { placementFields } from "../shared/host-assignment";
 import {
   configForRoute,
@@ -100,7 +100,10 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           })),
           projectConfigurations: Object.fromEntries(Object.entries(scope.projectConfigurations)
             .filter(([id]) => routingIds.has(id))
-            .map(([id, state]) => [id, { activeId: state.activeId, configurations: state.configurations.map(({ id, name }) => ({ id, name })) }])),
+            .map(([id, state]) => [id, {
+              activeId: state.activeId, workerSpeed: projectWorkerSpeed(state),
+              configurations: state.configurations.map(({ id, name }) => ({ id, name })),
+            }])),
           projectExcludedProviders: Object.fromEntries(Object.entries(scope.projectExcludedProviders).filter(([id]) => routingIds.has(id))),
         }),
         providers: directory.providers.map(p => ({ ...p, included: !scope.excludedProviders.includes(p.id) })),
@@ -178,7 +181,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         if ("projectId" in input) {
           requireManagedProject(scope.projects, input.projectId);
           const state = projectConfigurationsFor(scope.projectConfigurations, input.projectId);
-          const active = state?.configurations.find(configuration => configuration.id === state.activeId);
+          const active = activeProjectConfiguration(state);
           const overrides = { ...projectRouteOverrides(scope.projectRouting, input.projectId, scope.projectConfigurations) };
           if (candidates.length) overrides[input.grade] = candidates;
           else delete overrides[input.grade];
@@ -199,21 +202,30 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       store.change(scope => {
         requireManagedProject(scope.projects, projectId);
         if (scope.routingRevision !== expectedRevision) throw new Error(routingChanged);
-        const state = projectConfigurationsFor(scope.projectConfigurations, projectId) ?? { activeId: null, configurations: [] };
+        const state: ProjectConfigurations[string] = projectConfigurationsFor(scope.projectConfigurations, projectId)
+          ?? { activeId: null, configurations: [] };
         if (input.action === "create") {
           if (state.configurations.length >= projectConfigurationLimit)
             throw new Error("이 프로젝트에 설정을 더 추가할 수 없습니다. / This project has reached its configuration limit.");
           if (state.configurations.some(configuration => configuration.name.toLowerCase() === input.name.toLowerCase()))
             throw new Error("같은 이름의 설정이 있습니다. / A configuration already has that name.");
           const existing = projectRouteOverrides(scope.projectRouting, projectId, scope.projectConfigurations);
-          const configuration = { id: randomUUID(), name: input.name, routes: { ...existing } };
+          const configuration = {
+            id: randomUUID(), name: input.name, routes: { ...existing }, workerSpeed: projectWorkerSpeed(state),
+          };
           state.configurations.push(configuration);
           state.activeId = configuration.id;
-        } else {
+        } else if (input.action === "select") {
           if (state.activeId === input.id) return;
           if (input.id && !state.configurations.some(configuration => configuration.id === input.id))
             throw new Error("이 프로젝트의 설정을 찾을 수 없습니다. / Configuration not found in this project.");
           state.activeId = input.id;
+        } else {
+          const workerSpeed = input.speed ?? undefined;
+          if (projectWorkerSpeed(state) === workerSpeed) return;
+          const active = activeProjectConfiguration(state);
+          if (active) active.workerSpeed = workerSpeed;
+          else state.defaultWorkerSpeed = workerSpeed;
         }
         scope.projectConfigurations = { ...scope.projectConfigurations, [projectId]: state };
         scope.routingRevision++;

@@ -309,7 +309,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
         theme={theme} disabled={settingsDisabled} change={async input => {
           if (!settingsAreCurrent()) return false;
           const result = await act(() => changeConfiguration(input),
-            t("모델 설정을 적용했습니다.", "Model configuration activated."), "routing");
+            input.action === "set-speed" ? t("작업 속도를 저장했습니다.", "Worker speed saved.")
+              : t("모델 설정을 적용했습니다.", "Model configuration activated."), "routing");
           if (live.current) await refresh(!!result);
           return !!result?.ok;
         }} />}

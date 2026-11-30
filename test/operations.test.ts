@@ -28,7 +28,7 @@ const job: DispatchInput = {
   projectId, workspaceId, title: "Test", prompt: "Synthetic task", grade: "C",
   expectedRoute: route, requestKey: "synthetic-job-01",
 };
-type CreateInput = { agentId: string; idempotencyKey: string; clientMessageId: string; parent: string; config: { provider: string; modeId?: string; options?: { auto_accept?: boolean } }; prompt: string; metadata: Record<string, unknown> };
+type CreateInput = { agentId: string; idempotencyKey: string; clientMessageId: string; parent: string; config: { provider: string; modeId?: string; options?: { auto_accept?: boolean; service_tier?: string } }; prompt: string; metadata: Record<string, unknown> };
 type Rpc = { name: string; input: { parse(value: unknown): unknown }; output: { parse(value: unknown): unknown } };
 type Callback = (input: unknown, ctx: { paseo: unknown }) => Promise<unknown>;
 const page = <T,>(entries: T[]) => ({ entries, pageInfo: { hasMore: false, nextCursor: null } });
@@ -52,6 +52,7 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
   const events: string[] = [];
   const activity = { quotas: {} as Record<string,number>, modes: [{id:"auto",label:"Default Permissions"}, {id:"auto-review",label:"Auto-review"}], beforeModelList: () => {}, providers: ["codex", "cursor"], hiddenProjects: new Set<string>() };
   const runtime = { supportsToolInvocations:true, supportsMcpServers:true };
+  const speed = { ultrafast: true, error: false };
   const paseo = {
     projects: { list: async () => ({projects: workspaces.filter(w => !activity.hiddenProjects.has(w.projectId)).map(w => ({projectId: w.projectId, projectDisplayName: w.projectDisplayName, projectRootPath: w.workspaceDirectory}))}) },
     workspaces: {
@@ -94,6 +95,13 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
       }))}),
       listAvailable: async () => { events.push("providers.list"); return {providers: activity.providers.map(provider => ({provider,available:provider !== "offline"}))}; },
       listModes: async () => ({modes:activity.modes}),
+      listControls: async ({provider}: {provider: string}) => ({
+        ...(speed.error && {error: "synthetic lookup error"}),
+        controls: provider.startsWith("codex/") ? [{
+          type: "select", key: "service_tier", label: "Speed",
+          choices: [{value:"default",label:"Normal"},{value:"priority",label:"Fast"}, ...(speed.ultrafast ? [{value:"ultrafast",label:"Ultrafast"}] : [])],
+        }] : [],
+      }),
       snapshot: async () => ({entries: [{provider: "custom-agent", label: "My Code Studio"}]}),
       listModels: async (provider: string) => {
         activity.beforeModelList();
@@ -117,7 +125,7 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
     const output = await t.execute(t.input.parse(input) as never, { paseo, agent: { id: caller } } as unknown as PluginHandlerContext & {agent: {id: string}});
     return JSON.parse(output.text);
   }
-  return { handlers, events, sessions, sent, history, activity, runtime, store, call, tool, dir, paseo };
+  return { handlers, events, sessions, sent, history, activity, runtime, speed, store, call, tool, dir, paseo };
 }
 
 test("initial setup requests only the diagnostics needed for its coordinator preview", async () => {
@@ -475,6 +483,39 @@ test("a project configuration changes preview and new dispatch while preserving 
   await s.call(change, { projectId, action: "select", id, expectedRevision: restored.revision });
   expect((await settings()).projectRouting[projectId].C).toEqual([alternate]);
   expect(s.store.read().projectRouting[projectId].C).toEqual([route]);
+});
+
+test("project configurations set the first worker prompt's speed and replay the original creation options", async () => {
+  const s = scenario();
+  const settings = () => s.call(operationState, {});
+  const change = (input: Record<string, unknown>, expectedRevision: number) =>
+    s.call(changeProjectConfiguration, { projectId, ...input, expectedRevision });
+  await change({action:"set-speed", speed:"fast"}, 0);
+  const initial = await settings();
+  expect(initial.projectConfigurations[projectId].workerSpeed).toBe("fast");
+  await change({action:"create", name:"Launch"}, initial.revision);
+  const copied = await settings();
+  expect(copied.projectConfigurations[projectId].workerSpeed).toBe("fast");
+  await change({action:"set-speed", speed:"ultrafast"}, copied.revision);
+  await expect(change({action:"set-speed", speed:"default"}, copied.revision)).rejects.toThrow(/Routing changed/);
+  const first = await s.tool("assign_board_worker", {job});
+  expect(s.sessions.get(first.sessionId)).toMatchObject({prompt:job.prompt, config:{options:{service_tier:"ultrafast"}}});
+  const saved = await settings();
+  await change({action:"select", id:null}, saved.revision);
+  expect(await s.tool("assign_board_worker", {job})).toEqual(first);
+  const next = await s.tool("assign_board_worker", {job:{...job, requestKey:"synthetic-job-02"}});
+  expect(s.sessions.get(next.sessionId)?.config.options?.service_tier).toBe("priority");
+});
+
+test("worker speed uses Normal for an unsupported tier and stops before launch if speed lookup fails", async () => {
+  const s = scenario();
+  s.speed.ultrafast = false;
+  await s.call(changeProjectConfiguration, {projectId, action:"set-speed", speed:"ultrafast", expectedRevision:0});
+  const first = await s.tool("assign_board_worker", {job});
+  expect(s.sessions.get(first.sessionId)?.config.options?.service_tier).toBe("default");
+  s.speed.error = true;
+  await expect(s.tool("assign_board_worker", {job:{...job, requestKey:"synthetic-job-02"}})).rejects.toThrow(/Could not verify/);
+  expect(s.sessions.size).toBe(1);
 });
 
 test("planning and dispatch use the destination project's candidate order and retain retry receipts", async () => {

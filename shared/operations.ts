@@ -5,7 +5,7 @@ import { workImages } from "./work-images";
 import { placementFields, type TaskPlatform } from "./host-assignment";
 export { WORK_IMAGE_MIME_TYPES, MAX_WORK_IMAGES, MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, type WorkImage } from "./work-images";
 import { catalogModelSchema, providerEntrySchema, workerModeProvider, gradeSchema, workerGradeSchema, routeChoiceSchema, routePolicySchema, dispatchProjectId, projectRoutingSchema, projectExcludedProvidersSchema } from "./dispatch";
-import { projectConfigurationId, projectConfigurationLabelsSchema, projectConfigurationName } from "./dispatch";
+import { projectConfigurationId, projectConfigurationLabelsSchema, projectConfigurationName, workerSpeedSchema } from "./dispatch";
 
 export const operationState = defineRpc({
   name: "board.operations",
@@ -58,6 +58,7 @@ export const changeProjectConfiguration = defineRpc({
   input: z.discriminatedUnion("action", [
     z.strictObject({ ...configurationEdit, action: z.literal("create"), name: projectConfigurationName }),
     z.strictObject({ ...configurationEdit, action: z.literal("select"), id: projectConfigurationId.nullable() }),
+    z.strictObject({ ...configurationEdit, action: z.literal("set-speed"), speed: workerSpeedSchema.nullable() }),
   ]),
   output: z.object({ ok: z.boolean() }),
 });
