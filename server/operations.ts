@@ -9,10 +9,10 @@ import { listSentRequests } from "../shared/sent-requests";
 import { SessionPhotoStore } from "./session-photos";
 import { SentRequestStore } from "./sent-requests";
 import { createHash, randomUUID } from "node:crypto";
-import { askDigest, changeProjectConfiguration, operationState, requestWork, setProviderInclusion, setWorkerMode, setupCoordinator, updateRouting, workPlacementText } from "../shared/operations";
+import { askDigest, changeProjectConfiguration, operationState, requestWork, setProviderInclusion, setWorkerMode, setupCoordinator, updateRouting, workerModelSpeedOptions, workPlacementText } from "../shared/operations";
 import { archiveRetiredCoordinator, coordinatorPinSettings, pinCurrentCoordinator, retiredCoordinatorState, setCoordinatorAutoPin } from "../shared/operations";
 import { dispatchInputSchema, dispatchProjectId, includedCatalog, sameRoute, workerGradeSchema, effectiveWorkerMode, projectProviderExclusions, projectRouteOverrides, routingForProject } from "../shared/dispatch";
-import { activeProjectConfiguration, projectConfigurationLimit, projectConfigurationsFor, projectWorkerSpeed, type ProjectConfigurations } from "../shared/dispatch";
+import { activeProjectConfiguration, modelSpeedTierSchema, projectConfigurationLimit, projectConfigurationsFor, projectModelSpeeds, projectWorkerSpeed, sameModel, type ProjectConfigurations } from "../shared/dispatch";
 import { placementFields } from "../shared/host-assignment";
 import {
   configForRoute,
@@ -21,6 +21,7 @@ import {
   requireWorkerMode,
   readProviderAvailability,
   readManagedWorkspaces,
+  readWorkerSpeedTiers,
   resolveRoute,
   validateCandidates,
 } from "./dispatch";
@@ -51,6 +52,12 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
   }
   function requireManagedProject(projects: string[], projectId: string) {
     if (!projects.includes(projectId)) throw new Error("이 호스트에서 관리하는 프로젝트를 선택해 주세요. Choose a managed project on this host.");
+  }
+  async function findRoutingProject(paseo: PluginHandlerContext["paseo"], projectId: string) {
+    requireManagedProject(store.read().projects, projectId);
+    const project = (await paseo.projects.list()).projects.find(project => project.projectId === projectId);
+    if (!project) throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
+    return project;
   }
   function register(server: PluginServerContext) {
     registerDispatchHosts(server, store, invalidate);
@@ -101,7 +108,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           projectConfigurations: Object.fromEntries(Object.entries(scope.projectConfigurations)
             .filter(([id]) => routingIds.has(id))
             .map(([id, state]) => [id, {
-              activeId: state.activeId, workerSpeed: projectWorkerSpeed(state),
+              activeId: state.activeId, workerSpeed: projectWorkerSpeed(state), modelSpeeds: projectModelSpeeds(state),
               configurations: state.configurations.map(({ id, name }) => ({ id, name })),
             }])),
           projectExcludedProviders: Object.fromEntries(Object.entries(scope.projectExcludedProviders).filter(([id]) => routingIds.has(id))),
@@ -194,11 +201,19 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       });
       return { ok: true };
     });
+    server.handle(workerModelSpeedOptions, async ({ projectId, model }, { paseo }) => {
+      const project = await findRoutingProject(paseo, projectId);
+      const tiers = await readWorkerSpeedTiers(paseo, model, project.projectRootPath);
+      return { speeds: modelSpeedTierSchema.options.filter(speed => !!tiers?.[speed]) };
+    });
     server.handle(changeProjectConfiguration, async (input, { paseo }) => {
       const { projectId, expectedRevision } = input;
-      requireManagedProject(store.read().projects, projectId);
-      if (!(await paseo.projects.list()).projects.some(project => project.projectId === projectId))
-        throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
+      const project = await findRoutingProject(paseo, projectId);
+      if (input.action === "set-model-speed" && input.speed && input.speed !== "provider-default") {
+        const tiers = await readWorkerSpeedTiers(paseo, input.model, project.projectRootPath);
+        if (!tiers?.[input.speed])
+          throw new Error("이 모델에서 선택한 속도를 제공하지 않습니다. / This model does not offer the selected speed.");
+      }
       store.change(scope => {
         requireManagedProject(scope.projects, projectId);
         if (scope.routingRevision !== expectedRevision) throw new Error(routingChanged);
@@ -211,7 +226,8 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
             throw new Error("같은 이름의 설정이 있습니다. / A configuration already has that name.");
           const existing = projectRouteOverrides(scope.projectRouting, projectId, scope.projectConfigurations);
           const configuration = {
-            id: randomUUID(), name: input.name, routes: { ...existing }, workerSpeed: projectWorkerSpeed(state),
+            id: randomUUID(), name: input.name, routes: { ...existing },
+            workerSpeed: projectWorkerSpeed(state), modelSpeeds: projectModelSpeeds(state),
           };
           state.configurations.push(configuration);
           state.activeId = configuration.id;
@@ -220,12 +236,21 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           if (input.id && !state.configurations.some(configuration => configuration.id === input.id))
             throw new Error("이 프로젝트의 설정을 찾을 수 없습니다. / Configuration not found in this project.");
           state.activeId = input.id;
-        } else {
+        } else if (input.action === "set-speed") {
           const workerSpeed = input.speed ?? undefined;
           if (projectWorkerSpeed(state) === workerSpeed) return;
           const active = activeProjectConfiguration(state);
           if (active) active.workerSpeed = workerSpeed;
           else state.defaultWorkerSpeed = workerSpeed;
+        } else {
+          const speeds = projectModelSpeeds(state);
+          const stored = speeds.find(entry => sameModel(entry, input.model));
+          if ((stored?.speed ?? null) === input.speed) return;
+          const next = speeds.filter(entry => !sameModel(entry, input.model));
+          if (input.speed) next.push({ ...input.model, speed: input.speed });
+          const active = activeProjectConfiguration(state);
+          if (active) active.modelSpeeds = next;
+          else state.defaultModelSpeeds = next;
         }
         scope.projectConfigurations = { ...scope.projectConfigurations, [projectId]: state };
         scope.routingRevision++;

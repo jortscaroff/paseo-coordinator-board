@@ -5,7 +5,7 @@ import { workImages } from "./work-images";
 import { placementFields, type TaskPlatform } from "./host-assignment";
 export { WORK_IMAGE_MIME_TYPES, MAX_WORK_IMAGES, MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, type WorkImage } from "./work-images";
 import { catalogModelSchema, providerEntrySchema, workerModeProvider, gradeSchema, workerGradeSchema, routeChoiceSchema, routePolicySchema, dispatchProjectId, projectRoutingSchema, projectExcludedProvidersSchema } from "./dispatch";
-import { projectConfigurationId, projectConfigurationLabelsSchema, projectConfigurationName, workerSpeedSchema } from "./dispatch";
+import { modelKeySchema, modelSpeedSchema, modelSpeedTierSchema, projectConfigurationId, projectConfigurationLabelsSchema, projectConfigurationName, workerSpeedSchema } from "./dispatch";
 
 export const operationState = defineRpc({
   name: "board.operations",
@@ -59,10 +59,16 @@ export const changeProjectConfiguration = defineRpc({
     z.strictObject({ ...configurationEdit, action: z.literal("create"), name: projectConfigurationName }),
     z.strictObject({ ...configurationEdit, action: z.literal("select"), id: projectConfigurationId.nullable() }),
     z.strictObject({ ...configurationEdit, action: z.literal("set-speed"), speed: workerSpeedSchema.nullable() }),
+    z.strictObject({ ...configurationEdit, action: z.literal("set-model-speed"), model: modelKeySchema, speed: modelSpeedSchema.nullable() }),
   ]),
   output: z.object({ ok: z.boolean() }),
 });
 export type ProjectConfigurationChange = z.input<typeof changeProjectConfiguration.input>;
+export const workerModelSpeedOptions = defineRpc({
+  name: "board.worker-model-speed-options",
+  input: z.strictObject({ projectId: dispatchProjectId, model: modelKeySchema }),
+  output: z.object({ speeds: z.array(modelSpeedTierSchema) }),
+});
 export const setupCoordinator = defineRpc({
   name: "board.setup-coordinator",
   input: z.strictObject({

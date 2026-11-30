@@ -40,17 +40,23 @@ export const projectRoutingSchema = z.record(dispatchProjectId, projectRoutePoli
 export const projectConfigurationName = z.string().trim().min(1).max(60);
 export const projectConfigurationId = z.uuid();
 export const workerSpeedSchema = z.enum(["default", "fast", "ultrafast"]);
+export const modelSpeedTierSchema = z.enum(["default", "flex", "fast", "ultrafast"]);
+export const modelSpeedSchema = z.union([modelSpeedTierSchema, z.literal("provider-default")]);
+export const modelKeySchema = routeChoiceSchema.pick({ provider: true, model: true });
+const modelSpeedsSchema = z.array(modelKeySchema.extend({ speed: modelSpeedSchema }));
 const configurationLabel = z.object({ id: projectConfigurationId, name: projectConfigurationName });
 export const projectConfigurationLimit = 12;
 export const projectConfigurationsSchema = z.record(dispatchProjectId, z.object({
   activeId: projectConfigurationId.nullable(),
   defaultWorkerSpeed: workerSpeedSchema.optional(),
+  defaultModelSpeeds: modelSpeedsSchema.optional(),
   configurations: z.array(configurationLabel.extend({
-    routes: projectRoutePolicySchema, workerSpeed: workerSpeedSchema.optional(),
+    routes: projectRoutePolicySchema, workerSpeed: workerSpeedSchema.optional(), modelSpeeds: modelSpeedsSchema.optional(),
   })).max(projectConfigurationLimit),
 }));
 export const projectConfigurationLabelsSchema = z.record(dispatchProjectId, z.object({
   activeId: projectConfigurationId.nullable(), configurations: z.array(configurationLabel), workerSpeed: workerSpeedSchema.optional(),
+  modelSpeeds: modelSpeedsSchema.optional(),
 }));
 export const projectExcludedProvidersSchema = z.record(dispatchProjectId, z.array(identifier));
 export const workspaceChoiceSchema = z.object({ id: identifier, projectId: dispatchProjectId, title: z.string() });
@@ -71,6 +77,9 @@ export type RoutePolicy = z.infer<typeof routePolicySchema>;
 export type ProjectRouting = z.infer<typeof projectRoutingSchema>;
 export type ProjectConfigurations = z.infer<typeof projectConfigurationsSchema>;
 export type WorkerSpeed = z.infer<typeof workerSpeedSchema>;
+export type ModelSpeed = z.infer<typeof modelSpeedSchema>;
+export type ModelSpeedTier = z.infer<typeof modelSpeedTierSchema>;
+export type ModelKey = z.infer<typeof modelKeySchema>;
 export type ProjectExcludedProviders = z.infer<typeof projectExcludedProvidersSchema>;
 export type WorkspaceChoice = z.infer<typeof workspaceChoiceSchema>;
 export type DispatchInput = z.infer<typeof dispatchInputSchema>;
@@ -86,6 +95,20 @@ export function activeProjectConfiguration(state: ProjectConfigurations[string] 
 export function projectWorkerSpeed(state: ProjectConfigurations[string] | undefined) {
   const active = activeProjectConfiguration(state);
   return active ? active.workerSpeed : state?.defaultWorkerSpeed;
+}
+
+export function projectModelSpeeds(state: ProjectConfigurations[string] | undefined) {
+  const active = activeProjectConfiguration(state);
+  return (active ? active.modelSpeeds : state?.defaultModelSpeeds) ?? [];
+}
+
+export function sameModel(a: ModelKey, b: ModelKey) {
+  return a.provider === b.provider && a.model === b.model;
+}
+
+export function workerSpeedForModel(state: ProjectConfigurations[string] | undefined, model: ModelKey) {
+  const speed = projectModelSpeeds(state).find(entry => sameModel(entry, model))?.speed;
+  return speed === "provider-default" ? undefined : speed ?? projectWorkerSpeed(state);
 }
 
 export function projectRouteOverrides(projectRouting: ProjectRouting | undefined, projectId: string, configurations?: ProjectConfigurations) {

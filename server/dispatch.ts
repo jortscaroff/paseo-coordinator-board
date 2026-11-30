@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { reportingKey } from "../shared/contract";
 import {
-  available, dispatchInputSchema, effectiveWorkerMode, includedCatalog, projectConfigurationsFor, projectProviderExclusions, projectWorkerSpeed,
-  resolveRoute, routingForProject, sameRoute, supportsWorkerHooks,
-  type CatalogModel, type DispatchInput, type ProviderEntry, type ProjectConfigurations, type ProjectExcludedProviders, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkerSpeed, type WorkspaceChoice,
+  available, dispatchInputSchema, effectiveWorkerMode, includedCatalog, projectConfigurationsFor, projectProviderExclusions, workerSpeedForModel,
+  resolveRoute, routingForProject, sameRoute, supportsWorkerHooks, modelSpeedTierSchema,
+  type CatalogModel, type DispatchInput, type ModelKey, type ModelSpeedTier, type ProviderEntry, type ProjectConfigurations, type ProjectExcludedProviders, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkspaceChoice,
 } from "../shared/dispatch";
 import { readAccountUsage } from "./usage-routing";
 import { canReceiveBoardInput, readPages } from "./discovery";
@@ -186,16 +186,20 @@ type WorkerTarget = {
   deliver?: (worker: Awaited<ReturnType<Sdk["agents"]["create"]>>, parent: string, messageId: string, text: string) => Promise<void>;
 };
 
-async function resolveWorkerSpeed(paseo: ProviderSdk, route: RouteChoice, cwd: string, speed: WorkerSpeed) {
-  const result = await paseo.providers.listControls({ provider: route.provider + "/" + route.model, cwd }).catch(() => null);
+export async function readWorkerSpeedTiers(paseo: ProviderSdk, model: ModelKey, cwd: string): Promise<Partial<Record<ModelSpeedTier, string>> | null> {
+  const result = await paseo.providers.listControls({ provider: model.provider + "/" + model.model, cwd }).catch(() => null);
   if (!result || result.error)
     throw new Error("대상 호스트의 작업 속도를 확인할 수 없습니다. / Could not verify worker speed on the destination host.");
   const control = result.controls?.find(control => control.type === "select" && control.key === "service_tier");
-  if (control?.type !== "select") return;
-  const offered = control.choices.map(choice => choice.value);
-  if (offered.includes(speed)) return speed;
-  if (speed === "fast" && offered.includes("priority")) return "priority";
-  return "default";
+  if (control?.type !== "select") return null;
+  const offered = new Set(control.choices.map(choice => choice.value));
+  const tiers: Partial<Record<ModelSpeedTier, string>> = {};
+  for (const speed of modelSpeedTierSchema.options) {
+    if (offered.has(speed)) tiers[speed] = speed;
+  }
+  tiers.fast ??= control.choices.find(choice => choice.label.toLowerCase() === "fast")?.value
+    ?? (offered.has("priority") ? "priority" : undefined);
+  return tiers;
 }
 
 function validateCoordinatorRoute(route: RouteChoice, catalog: CatalogModel[], excluded: string[], needsHooks: boolean | undefined,
@@ -221,7 +225,7 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces" | 
       workerModeOverrides: state.workerModeOverrides ?? {},
       coordinator: state.coordinator,
       routing: routingForProject(state.routing, state.projectRouting, input.projectId, state.projectConfigurations),
-      workerSpeed: projectWorkerSpeed(projectConfigurationsFor(state.projectConfigurations, input.projectId)),
+      workerSpeed: workerSpeedForModel(projectConfigurationsFor(state.projectConfigurations, input.projectId), input.expectedRoute),
       excluded: [...state.excludedProviders, ...projectProviderExclusions(state.projectExcludedProviders, input.projectId)],
       usageRouting: state.usageRouting !== false,
     };
@@ -269,13 +273,13 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces" | 
     const checkUsage = usesBoardUsage(initial);
     const provider = route.provider;
     modeId = effectiveWorkerMode(provider, initial.workerModeOverrides);
-    const [catalog, usage, tier] = await Promise.all([
+    const [catalog, usage, tiers] = await Promise.all([
       readCatalog(paseo, target.workspaceDirectory),
       checkUsage ? readAccountUsage(paseo) : [],
-      initial.workerSpeed ? resolveWorkerSpeed(paseo, route, target.workspaceDirectory, initial.workerSpeed) : undefined,
+      initial.workerSpeed ? readWorkerSpeedTiers(paseo, route, target.workspaceDirectory) : null,
       modeId ? requireWorkerMode(paseo, provider, modeId, target.workspaceDirectory) : undefined,
     ]);
-    serviceTier = tier;
+    if (tiers && initial.workerSpeed) serviceTier = tiers[initial.workerSpeed] ?? "default";
     const state = scopeForProject();
     if (state.workerSpeed !== initial.workerSpeed)
       throw new Error("작업 속도 설정이 바뀌었습니다. 미리보기를 다시 확인해 주세요. / Worker speed settings changed. Preview the assignment again.");

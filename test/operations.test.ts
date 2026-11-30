@@ -52,7 +52,7 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
   const events: string[] = [];
   const activity = { quotas: {} as Record<string,number>, modes: [{id:"auto",label:"Default Permissions"}, {id:"auto-review",label:"Auto-review"}], beforeModelList: () => {}, providers: ["codex", "cursor"], hiddenProjects: new Set<string>() };
   const runtime = { supportsToolInvocations:true, supportsMcpServers:true };
-  const speed = { ultrafast: true, error: false };
+  const speed = { ultrafast: true, error: false, extraModel: "" };
   const paseo = {
     projects: { list: async () => ({projects: workspaces.filter(w => !activity.hiddenProjects.has(w.projectId)).map(w => ({projectId: w.projectId, projectDisplayName: w.projectDisplayName, projectRootPath: w.workspaceDirectory}))}) },
     workspaces: {
@@ -99,7 +99,7 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
         ...(speed.error && {error: "synthetic lookup error"}),
         controls: provider.startsWith("codex/") ? [{
           type: "select", key: "service_tier", label: "Speed",
-          choices: [{value:"default",label:"Normal"},{value:"priority",label:"Fast"}, ...(speed.ultrafast ? [{value:"ultrafast",label:"Ultrafast"}] : [])],
+          choices: [{value:"default",label:"Normal"},{value:"flex",label:"Flex"},{value:"priority",label:"Fast"}, ...(speed.ultrafast ? [{value:"ultrafast",label:"Ultrafast"}] : [])],
         }] : [],
       }),
       snapshot: async () => ({entries: [{provider: "custom-agent", label: "My Code Studio"}]}),
@@ -109,7 +109,10 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
         if (provider === "empty") return {models:[]};
         if (provider === "custom-agent") return {models:[{id:"custom/v1", label:"My model"}]};
         const model = provider === "codex" ? route : alternate;
-        return { models: [{id: model.model, label: "Fixture", thinkingOptions: model.effort ? [{id: model.effort}] : [], isDefault: true}] };
+        return { models: [
+          {id: model.model, label: "Fixture", thinkingOptions: model.effort ? [{id: model.effort}] : [], isDefault: true},
+          ...(provider === "codex" && speed.extraModel ? [{id:speed.extraModel,label:"Other model"}] : []),
+        ] };
       },
     },
   };
@@ -516,6 +519,39 @@ test("worker speed uses Normal for an unsupported tier and stops before launch i
   s.speed.error = true;
   await expect(s.tool("assign_board_worker", {job:{...job, requestKey:"synthetic-job-02"}})).rejects.toThrow(/Could not verify/);
   expect(s.sessions.size).toBe(1);
+});
+
+test("a model speed wins over its configuration speed, is copied, and can be cleared", async () => {
+  const s = scenario();
+  s.speed.extraModel = "other-codex-model";
+  const settings = () => s.call(operationState, {});
+  const change = async (input: Record<string, unknown>) => s.call(changeProjectConfiguration, {
+    ...input, projectId, expectedRevision: (await settings()).revision,
+  });
+  const model = {provider:route.provider,model:route.model};
+  const setModel = (speed: string | null) => change({action:"set-model-speed", model, speed});
+  const dispatch = async (key: string, expectedRoute = route) => {
+    const receipt = await s.tool("assign_board_worker", {job: {...job, expectedRoute, routeSource:"coordinator", requestKey:key}});
+    return s.sessions.get(receipt.sessionId)?.config.options?.service_tier;
+  };
+  await change({action:"set-speed", speed:"fast"});
+  await setModel("ultrafast");
+  expect((await settings()).projectConfigurations[projectId].modelSpeeds).toEqual([{...model,speed:"ultrafast"}]);
+  expect(await dispatch("model-speed-first")).toBe("ultrafast");
+  expect(await dispatch("model-speed-other",{...route,model:s.speed.extraModel,effort:null})).toBe("priority");
+  await change({action:"create", name:"Copy"});
+  expect((await settings()).projectConfigurations[projectId].modelSpeeds).toEqual([{...model,speed:"ultrafast"}]);
+  await setModel("provider-default");
+  expect(await dispatch("model-speed-provider")).toBeUndefined();
+  await setModel("flex");
+  expect(await dispatch("model-speed-flex")).toBe("flex");
+  await setModel(null);
+  expect(await dispatch("model-speed-cleared")).toBe("priority");
+  await change({action:"select", id:null});
+  expect(await dispatch("model-speed-original")).toBe("ultrafast");
+  s.speed.ultrafast = false;
+  expect(await dispatch("model-speed-target")).toBe("default");
+  await expect(setModel("ultrafast")).rejects.toThrow(/does not offer/);
 });
 
 test("planning and dispatch use the destination project's candidate order and retain retry receipts", async () => {

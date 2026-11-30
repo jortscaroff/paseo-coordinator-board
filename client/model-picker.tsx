@@ -7,9 +7,10 @@ import { useBoardLanguage } from "./language";
 import { modelChoices, pickedRoute, type ModelDirectory } from "./model-choices";
 
 // Search and pick one model for a grade. Used to replace the coordinator and to add a routing candidate.
-export function ModelPicker({ data, grade, theme, taken, selected, provider, disabled = false, onPick }: {
+export function ModelPicker({ data, grade, theme, taken, selected, provider, disabled = false, showRouteStatus = true, onPick }: {
   data: ModelDirectory; grade: Grade; theme: Theme; taken?: readonly RouteChoice[];
   provider?: string;
+  showRouteStatus?: boolean;
   selected?: Pick<RouteChoice, "provider" | "model"> | null; disabled?: boolean; onPick: (route: RouteChoice) => void;
 }) {
   const { t } = useBoardLanguage();
@@ -46,8 +47,8 @@ export function ModelPicker({ data, grade, theme, taken, selected, provider, dis
           const chosen = selected?.provider === row.provider && selected.model === row.model;
           const name = view.titled ? row.label : row.provider + " / " + row.model;
           // The coordinator's row names the model for the next one. The session running now may use another.
-          const tags = [row.recommended && t("추천", "Recommended"),
-            row.current && (grade === "M" ? t("다음 교체에 씀", "Used for the next replacement") : t("사용 중", "In use"))].filter(Boolean).join(" · ");
+          const tags = showRouteStatus ? [row.recommended && t("추천", "Recommended"),
+            row.current && (grade === "M" ? t("다음 교체에 씀", "Used for the next replacement") : t("사용 중", "In use"))].filter(Boolean).join(" · ") : "";
           return <Pressable key={row.model} accessibilityRole="button"
             accessibilityLabel={[row.provider + " / " + row.model, tags, row.disabled].filter(Boolean).join(" · ")}
             accessibilityState={{ disabled: !!row.disabled || disabled, selected: chosen }} disabled={!!row.disabled || disabled}

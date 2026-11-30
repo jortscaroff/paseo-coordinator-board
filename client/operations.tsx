@@ -305,11 +305,12 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     <View style={section}>
       <Text accessibilityRole="header" style={heading}>{t("모델 배정", "Model routing")}</Text>
       <Text style={{ color: muted }}>{t("어떤 일에 어떤 모델을 쓰는지 한눈에 보고, 그 줄에서 바로 바꿉니다. 바꾼 내용은 바로 저장되어 다음 배정부터 적용됩니다.", "See which model each kind of work uses and change it on its row. Changes are saved at once and apply from the next assignment.")}</Text>
-      {projectId && routingSettings && data?.projectConfigurations && <ProjectConfigurationPicker key={projectId} data={data} projectId={projectId}
+      {projectId && routingSettings && data?.projectConfigurations && <ProjectConfigurationPicker key={projectId} data={routingSettings.data} projectId={projectId}
         theme={theme} disabled={settingsDisabled} change={async input => {
           if (!settingsAreCurrent()) return false;
           const result = await act(() => changeConfiguration(input),
             input.action === "set-speed" ? t("작업 속도를 저장했습니다.", "Worker speed saved.")
+              : input.action === "set-model-speed" ? t("모델 속도를 저장했습니다.", "Model speed saved.")
               : t("모델 설정을 적용했습니다.", "Model configuration activated."), "routing");
           if (live.current) await refresh(!!result);
           return !!result?.ok;
