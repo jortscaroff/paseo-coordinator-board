@@ -63,7 +63,7 @@ import type { BoardTasksView, ImportOpenPullTasksInput, ImportOpenPullTasksResul
 type Actions = { sessionHostLabel?: string; coordinator?: string | null; onCoordinator?: (id: string | null) => void; changing?: boolean; onOpen?: (id: string) => void; onEdit: (id: string) => void };
 
 export type BoardViewProps = Actions & {
-  theme: Theme; layout: PluginScreenProps["layout"]; hostLabel: string; hostId?: string; onOpenHostSession?: (serverId: string, agentId: string) => void;
+  theme: Theme; layout: PluginScreenProps["layout"]; hostLabel: string; hostId: string; onOpenHostSession?: (serverId: string, agentId: string) => void;
   readiness?: BoardReadiness | null; snapshot: Snapshot | null; error: string | null; loading: boolean; updatedAt: Date | null;
   tasksView?: BoardTasksView | null;
   onSaveTask?: (input: SaveTaskInput) => Promise<SaveBoardTaskResult>;
@@ -561,7 +561,7 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
         <BoardHosts current={{ id: hostId, label: hostLabel }} settings theme={theme} open={onOpenHostSession} />
         <BoardHosts current={{ id: hostId, label: hostLabel }} settings={false} theme={theme} open={onOpenHostSession} />
       </>}
-      <OperationsPanel settings={settings} theme={theme} coordinator={operationsReady ? coordinatorId ?? null : null} configured={operationsReady && !!configured}
+      <OperationsPanel settings={settings} theme={theme} hostId={hostId} coordinator={operationsReady ? coordinatorId ?? null : null} configured={operationsReady && !!configured}
         projectMembershipKey={projectMembershipKey} scopeChanging={actions.changing} refreshBoard={onRefresh} openCoordinator={coordinatorOpens ? actions.onOpen : undefined} action={coordinatorAction} digest={digest} />
       {assignmentNotice && inFilter(assignmentNotice.projectId) && <View style={{ gap: 4, padding: 10, borderLeftWidth: 3, borderColor: c.statusWarning, backgroundColor: c.surface1 }}>
         <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("작업 배정 실패", "Assignment failed")} · {projectName(assignmentNotice.projectId)}</Text>

@@ -9,6 +9,7 @@ import { boardScope, boardSnapshot, saveNote, setReporting } from "./shared/cont
 import { boardTasks, importOpenPullTasks, saveBoardTask, type BoardTasksView, type ImportOpenPullTasksInput, type SaveTaskInput } from "./shared/tasks";
 import { BoardLanguageProvider, useBoardLanguage } from "./client/language";
 import { BoardView } from "./client/board";
+import { useCoordinatorRequestDraftPersistence } from "./client/use-coordinator-request-draft";
 import { NoteEditor } from "./client/note-editor";
 import { SessionPhotoMessage } from "./client/session-photos";
 import { boardPhotoMessageSchema, isBoardPhotoMessage } from "./shared/session-photos";
@@ -144,6 +145,7 @@ function LocalSidebarItem({ host, theme, currentScreen, openScreen }: PluginSide
 }
 
 function SidebarItem(props: PluginSidebarItemProps) {
+  useCoordinatorRequestDraftPersistence();
   return <BoardLanguageProvider><LocalSidebarItem {...props} /></BoardLanguageProvider>;
 }
 
