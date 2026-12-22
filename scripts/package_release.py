@@ -20,6 +20,8 @@ required = {
     "server/notes.ts", "server/discovery.ts", "server/reporting.ts", "client/board.tsx",
     "shared/dispatch.ts", "shared/operations.ts", "server/dispatch.ts", "server/operations.ts", "server/lifecycle.ts",
     "server/digest.ts", "client/coordinator-pin.tsx", "client/operations.tsx", "client/photo-composer.tsx", "client/work-photos.ts", "client/route-editor.tsx", "client/providers.tsx",
+    "client/coordinator-request-draft.ts", "client/coordinator-request-draft-store.ts", "client/use-coordinator-request-draft.ts",
+    "client/coordinator-request-delivery.ts",
     "client/hosts.tsx", "shared/hosts.ts", "client/route-options.ts",
     "client/dispatch-hosts.tsx", "shared/dispatch-hosts.ts", "shared/host-assignment.ts",
     "server/board-sessions.ts", "server/host-assignment.ts", "server/session-decisions.ts", "server/worker-assignment.ts",

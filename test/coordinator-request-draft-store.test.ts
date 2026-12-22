@@ -1,0 +1,449 @@
+import { expect, spyOn, test } from "bun:test";
+import { createCoordinatorRequestDraftStore, type RequestDraftSettings } from "../client/coordinator-request-draft-store";
+import { requestDraftAfterEdit, requestDraftScope, type RequestDraft, type RequestDrafts } from "../client/coordinator-request-draft";
+
+const scope = requestDraftScope("host-a", "coordinator-a");
+const otherScope = requestDraftScope("host-b", "coordinator-b");
+const original = (): RequestDraft => ({ text: "Stored unfinished request", editedAt: Date.now() - 1000, id: "board-original-request" });
+
+function fixture(initial: RequestDrafts = {}) {
+  const store = createCoordinatorRequestDraftStore();
+  let disk = { revision: "0", values: { drafts: structuredClone(initial) } };
+  let visible = disk;
+  let nextWrite: Promise<void> | undefined;
+  let failures = 0;
+  const events: string[] = [];
+  const actions = {
+    saving: false, saveError: null,
+    async save(values: { drafts: RequestDrafts }, revision: string) {
+      events.push("save:" + revision);
+      const waiting = nextWrite;
+      nextWrite = undefined;
+      await waiting;
+      if (failures > 0) { failures--; return false; }
+      if (revision !== disk.revision) return false;
+      disk = { revision: String(Number(disk.revision) + 1), values: structuredClone(values) };
+      visible = disk;
+      return true;
+    },
+    async reload() { events.push("reload"); visible = disk; },
+    async reset() { return false; },
+  };
+  function settings(): RequestDraftSettings { return { ...actions, status: "ready", ...visible }; }
+  function edit(text: string, state = settings()) {
+    store.setText(scope, text, state);
+    const pending = store.getSnapshot().edits.get(scope);
+    if (pending?.kind !== "replace" || !pending.draft) throw Error("Expected a text draft");
+    return pending.draft;
+  }
+  return {
+    store, events, settings, edit, disk: () => disk.values.drafts,
+    loading: (): RequestDraftSettings => ({ ...actions, status: "loading" }),
+    error: (): RequestDraftSettings => ({ ...actions, status: "error", error: "Storage unavailable" }),
+    fail(count: number) { failures = count; },
+    hold() {
+      let release!: () => void;
+      nextWrite = new Promise<void>(resolve => { release = resolve; });
+      return release;
+    },
+    externalWrite(drafts: RequestDrafts) {
+      disk = { revision: String(Number(disk.revision) + 1), values: { drafts: structuredClone(drafts) } };
+    },
+    flush: () => store.persist(settings()),
+  };
+}
+
+for (const existing of [false, true]) {
+  test("a receipt clears its draft after saving acknowledges it, with " + (existing ? "previous text" : "empty storage"), async () => {
+    const f = fixture(existing ? { [scope]: original() } : {});
+    const release = f.hold();
+    const sent = f.edit("Request sent before saving finishes");
+    const writing = f.flush();
+    const receipt = () => f.store.clearSent(scope, sent);
+    release();
+    await writing;
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+    expect(f.disk()[scope]?.text).toBe(sent.text);
+    receipt();
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+  });
+}
+
+for (const action of ["erase", "receipt"] as const) {
+  test(action + " during a pending save persists the final deletion", async () => {
+    const f = fixture();
+    const release = f.hold();
+    const sent = f.edit("Pending request");
+    const writing = f.flush();
+    if (action === "erase") f.store.setText(scope, "", f.settings());
+    else f.store.clearSent(scope, sent);
+    await f.flush();
+    expect(f.events).toEqual(["save:0"]);
+    release();
+    await writing;
+    expect(f.store.getSnapshot().edits.has(scope)).toBe(true);
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+  });
+}
+
+test("an older write acknowledgment preserves the latest queued text", async () => {
+  const f = fixture();
+  const release = f.hold();
+  f.edit("First edit");
+  const writing = f.flush();
+  const latest = f.edit("Latest edit");
+  release();
+  await writing;
+  expect(f.disk()[scope]?.text).toBe("First edit");
+  expect(requestDraftAfterEdit(f.disk()[scope], f.store.getSnapshot().edits.get(scope), Date.now())).toEqual(latest);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(latest);
+});
+
+test("out of order receipts preserve a newer replacement and its pending deletion", async () => {
+  const f = fixture();
+  const earlier = f.edit("Earlier request");
+  await f.flush();
+  const newer = f.edit("Newer request");
+  f.store.clearSent(scope, earlier);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(newer);
+  f.store.clearSent(scope, newer);
+  f.store.clearSent(scope, earlier);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
+});
+
+test("an older receipt preserves newer text that has already been saved", async () => {
+  const f = fixture();
+  const earlier = f.edit("Earlier request");
+  await f.flush();
+  const newer = f.edit("Newer request");
+  await f.flush();
+  f.store.clearSent(scope, earlier);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(newer);
+  expect(f.store.getSnapshot().edits.size).toBe(0);
+});
+
+test("a stale empty snapshot cannot acknowledge deletion of a saved draft", async () => {
+  const f = fixture();
+  const stale = f.settings();
+  const sent = f.edit("Saved after the captured render");
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  await f.store.persist(stale);
+  expect(f.store.getSnapshot().edits.has(scope)).toBe(true);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
+});
+
+test("typing during initial loading cannot replace a stored draft", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  f.store.setText(scope, "Typing before restoration", f.loading());
+  await f.store.persist(f.loading());
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(saved);
+  expect(f.store.getSnapshot().edits.size).toBe(0);
+  expect(f.events).toEqual([]);
+});
+
+test("a storage error still allows text in memory until storage recovers", async () => {
+  const f = fixture();
+  const draft = f.edit("Keep writing while storage is unavailable", f.error());
+  await f.store.persist(f.error());
+  expect(f.events).toEqual([]);
+  expect(requestDraftAfterEdit(undefined, f.store.getSnapshot().edits.get(scope), Date.now())).toEqual(draft);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(draft);
+});
+
+test("a revision conflict reloads before retry and preserves the other scope", async () => {
+  const f = fixture();
+  const local = f.edit("Local request");
+  const other = original();
+  f.externalWrite({ [otherScope]: other });
+  await f.flush();
+  expect(f.events).toEqual(["save:0", "reload"]);
+  expect(f.store.getSnapshot().edits.has(scope)).toBe(true);
+  await f.flush();
+  expect(f.events).toEqual(["save:0", "reload", "save:1"]);
+  expect(f.disk()).toEqual({ [scope]: local, [otherScope]: other });
+  expect(f.store.getSnapshot().failed).toBe(false);
+});
+
+test("a transient failure reloads before retrying a confirmed deletion", async () => {
+  const sent = original();
+  const f = fixture({ [scope]: sent });
+  f.store.clearSent(scope, sent);
+  f.fail(1);
+  await f.flush();
+  expect(f.store.getSnapshot().failed).toBe(true);
+  expect(requestDraftAfterEdit(f.disk()[scope], f.store.getSnapshot().edits.get(scope), Date.now())).toBeUndefined();
+  await f.flush();
+  expect(f.events).toEqual(["save:0", "reload", "save:0"]);
+  expect(f.disk()[scope]).toBeUndefined();
+  expect(f.store.getSnapshot().failed).toBe(false);
+});
+
+for (const recovery of ["manual retry", "new edit"] as const) {
+  test("persistent failures stop retrying until " + recovery, async () => {
+    const f = fixture();
+    let draft = f.edit("Unsaved request");
+    f.fail(3);
+    await f.flush();
+    await f.flush();
+    await f.flush();
+    expect(f.events).toEqual(["save:0", "reload", "save:0", "reload"]);
+    expect(f.store.getSnapshot().failed).toBe(true);
+    expect(requestDraftAfterEdit(undefined, f.store.getSnapshot().edits.get(scope), Date.now())).toEqual(draft);
+    f.fail(0);
+    if (recovery === "manual retry") f.store.retry();
+    else draft = f.edit("Revised request");
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(draft);
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+    expect(f.store.getSnapshot().failed).toBe(false);
+  });
+}
+
+for (const newerFirst of [false, true]) {
+  test("receipts arriving " + (newerFirst ? "newer then earlier" : "earlier then newer") + " clear the sent draft even at equal timestamps", async () => {
+    const editedAt = Date.now();
+    const earlier: RequestDraft = { text: "Earlier sent request", editedAt, id: "board-earlier-request" };
+    const newer: RequestDraft = { text: "Newer sent request", editedAt, id: "board-newer-request" };
+    const f = fixture({ [scope]: newer });
+    for (const receipt of newerFirst ? [newer, earlier] : [earlier, newer]) f.store.clearSent(scope, receipt);
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+  });
+}
+
+test("a confirmed replacement clears its saved predecessor even when timestamps are equal", async () => {
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const f = fixture({ [scope]: { ...original(), editedAt: now } });
+    const sent = f.edit("Replacement sent before it can be saved");
+    f.fail(1);
+    await f.flush();
+    f.store.clearSent(scope, sent);
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+  } finally { clock.mockRestore(); }
+});
+
+test("a late receipt preserves a later saved draft after the clock moves backward", async () => {
+  const now = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const f = fixture();
+    const sent = f.edit("Earlier sent request");
+    await f.flush();
+    clock.mockReturnValue(now - 1000);
+    const unsent = f.edit("Later unsent request");
+    await f.flush();
+    f.store.clearSent(scope, sent);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(unsent);
+  } finally { clock.mockRestore(); }
+});
+
+test("a replacement retains an acknowledged predecessor through a stale settings observation", async () => {
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    const f = fixture({ [scope]: original() });
+    const stale = f.settings();
+    const saved = f.edit("Acknowledged replacement");
+    await f.flush();
+    await f.flush();
+    await f.store.persist(stale);
+    const sent = f.edit("Replacement composed from a stale render", stale);
+    f.fail(1);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(saved);
+    f.store.clearSent(scope, sent);
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+  } finally { clock.mockRestore(); }
+});
+
+test("a conflict reload does not give a receipt ownership of another writer's draft", async () => {
+  const f = fixture({ [scope]: original() });
+  const sent = f.edit("Local request");
+  const external = { ...original(), id: "board-external-request", text: "Other writer's unsent request" };
+  f.externalWrite({ [scope]: external });
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(external);
+  expect(f.store.getSnapshot().edits.size).toBe(0);
+});
+
+test("erasing and retyping while a predecessor is saving retains deletion ownership", async () => {
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    const f = fixture();
+    const release = f.hold();
+    const saved = f.edit("In-flight predecessor");
+    const writing = f.flush();
+    f.store.setText(scope, "", f.settings());
+    const sent = f.edit("Replacement after erasing");
+    release();
+    await writing;
+    f.fail(1);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(saved);
+    f.store.clearSent(scope, sent);
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+  } finally { clock.mockRestore(); }
+});
+
+test("whitespace edits preserve delivery identity while storing the exact text", async () => {
+  const f = fixture();
+  const first = f.edit("Task");
+  await f.flush();
+  const whitespace = f.edit(" \nTask \n");
+  expect(whitespace.id).toBe(first.id);
+  await f.flush();
+  expect(f.disk()[scope]?.text).toBe(" \nTask \n");
+  const revised = f.edit("Task revised");
+  expect(revised.id).not.toBe(first.id);
+  f.store.clearSent(scope, first);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(revised);
+});
+
+test("the same text after confirmation starts a new draft before deletion finishes saving", async () => {
+  const f = fixture();
+  const sent = f.edit("Task");
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  const next = f.edit("Task");
+  expect(next.id).not.toBe(sent.id);
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(next);
+});
+
+test("a later read error retains the last ready document and its text identity", async () => {
+  const saved = original();
+  const other = { ...original(), id: "board-other-request", text: "Other scope" };
+  const f = fixture({ [scope]: saved, [otherScope]: other });
+  await f.flush();
+  await f.store.persist(f.error());
+  expect(f.store.getSnapshot().cachedDrafts).toEqual({ [scope]: saved, [otherScope]: other });
+  const whitespace = f.edit(saved.text + " ", f.error());
+  expect(whitespace.id).toBe(saved.id);
+  await f.flush();
+  expect(f.disk()).toEqual({ [scope]: whitespace, [otherScope]: other });
+});
+
+test("expiry cleanup stops after repeated failures and can retry without a queued edit", async () => {
+  const saved = original();
+  const expired = { ...original(), editedAt: Date.now() - 7 * 24 * 60 * 60 * 1000 };
+  const f = fixture({ [scope]: saved, [otherScope]: expired });
+  f.fail(2);
+  await f.flush();
+  await f.flush();
+  await f.flush();
+  expect(f.events).toEqual(["save:0", "reload", "save:0", "reload"]);
+  expect(f.store.getSnapshot().edits.size).toBe(0);
+  expect(f.store.getSnapshot().failed).toBe(true);
+  f.store.retry();
+  await f.flush();
+  expect(f.disk()).toEqual({ [scope]: saved });
+  expect(f.store.getSnapshot().failed).toBe(false);
+});
+
+for (const change of ["semantic", "whitespace"] as const) {
+  test("a " + change + " edit after conflict reload does not acquire the hidden draft", async () => {
+    const f = fixture({ [scope]: original() });
+    const first = f.edit("Local request");
+    const external = { ...original(), id: "board-external-request", text: "Other writer's unsent request" };
+    f.externalWrite({ [scope]: external });
+    await f.flush();
+    expect(requestDraftAfterEdit(f.disk()[scope], f.store.getSnapshot().edits.get(scope), Date.now())).toEqual(first);
+    const sent = f.edit(change === "semantic" ? first.text + " revised" : first.text + " ");
+    f.fail(1);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(external);
+    f.store.clearSent(scope, sent);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(external);
+    expect(f.store.getSnapshot().edits.size).toBe(0);
+  });
+}
+
+test("another scope's acknowledged write does not acquire an unseen draft", async () => {
+  const f = fixture({ [scope]: original() });
+  const stale = f.settings();
+  const external = { ...original(), id: "board-external-request", text: "Unseen request in another scope" };
+  f.externalWrite({ [scope]: external });
+  f.store.setText(otherScope, "Other scope update", f.settings());
+  await f.flush();
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(external);
+  const sent = f.edit("Request composed from the earlier render", stale);
+  f.fail(1);
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(external);
+  expect(f.disk()[otherScope]?.text).toBe("Other scope update");
+});
+
+test("another scope's in-flight write does not acquire an unseen draft", async () => {
+  const f = fixture({ [scope]: original() });
+  const stale = f.settings();
+  const external = { ...original(), id: "board-external-request", text: "Unseen request in another scope" };
+  f.externalWrite({ [scope]: external });
+  f.store.setText(otherScope, "Other scope update", f.settings());
+  await f.flush();
+  const release = f.hold();
+  const writing = f.flush();
+  const sent = f.edit("Request composed while another scope saves", stale);
+  f.store.clearSent(scope, sent);
+  release();
+  await writing;
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(external);
+  expect(f.disk()[otherScope]?.text).toBe("Other scope update");
+});
+
+test("an explicitly edited visible draft becomes the new replacement baseline after a receipt", async () => {
+  const f = fixture({ [scope]: original() });
+  const first = f.edit("Local request");
+  const external = { ...original(), id: "board-external-request", text: "Other writer's unsent request" };
+  f.externalWrite({ [scope]: external });
+  await f.flush();
+  f.store.clearSent(scope, first);
+  expect(requestDraftAfterEdit(f.disk()[scope], f.store.getSnapshot().edits.get(scope), Date.now())).toEqual(external);
+  const sent = f.edit(external.text + " revised");
+  f.fail(1);
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
+});
+
+test("continued typing after failed saves retains the original replacement baseline", async () => {
+  const f = fixture({ [scope]: original() });
+  f.edit("First unsaved replacement");
+  f.fail(1);
+  await f.flush();
+  const sent = f.edit("Continued unsaved replacement");
+  f.fail(1);
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
+});

@@ -63,7 +63,7 @@ import type { BoardTasksView, ImportOpenPullTasksInput, ImportOpenPullTasksResul
 type Actions = { sessionHostLabel?: string; coordinator?: string | null; onCoordinator?: (id: string | null) => void; changing?: boolean; onOpen?: (id: string) => void; onEdit: (id: string) => void };
 
 export type BoardViewProps = Actions & {
-  theme: Theme; layout: PluginScreenProps["layout"]; hostLabel: string; hostId?: string; onOpenHostSession?: (serverId: string, agentId: string) => void;
+  theme: Theme; layout: PluginScreenProps["layout"]; hostLabel: string; hostId: string; onOpenHostSession?: (serverId: string, agentId: string) => void;
   readiness?: BoardReadiness | null; snapshot: Snapshot | null; error: string | null; loading: boolean; updatedAt: Date | null;
   tasksView?: BoardTasksView | null;
   onSaveTask?: (input: SaveTaskInput) => Promise<SaveBoardTaskResult>;
