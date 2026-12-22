@@ -82,6 +82,11 @@ export const judgment = z.object({
 });
 const savedChangeRequest = pullChangeRequestSchema.extend({ response: z.string().optional() });
 const coordinatorConfig = z.object({ provider: z.string(), thinkingOptionId: z.string().optional(), modeId: z.string().optional() });
+const coordinatorStart = z.object({
+  id: z.string(), previous: z.string().nullable(), config: coordinatorConfig,
+  language: z.enum(["ko", "en"]).optional(),
+  skipHandoff: z.boolean().optional(),
+});
 const schema = z.object({
   projects: z.array(z.string()), coordinator: z.string().nullable(),
   enforceWorkerRoutes: z.boolean().default(false),
@@ -188,15 +193,8 @@ const schema = z.object({
     // The conversation question this reply answers, so its arrival closes that question and no other.
     question: z.string().max(64).optional(),
   })).default({}),
-  pendingCoordinator: z.object({
-    id: z.string(), previous: z.string().nullable(),
-    config: coordinatorConfig,
-    language: z.enum(["ko", "en"]).optional(),
-  }).optional(),
-  createdCoordinator: z.object({
-    id: z.string(), previous: z.string().nullable(), workspaceId: z.string(), config: coordinatorConfig,
-    language: z.enum(["ko", "en"]).optional(),
-  }).optional(),
+  pendingCoordinator: coordinatorStart.optional(),
+  createdCoordinator: coordinatorStart.extend({ workspaceId: z.string() }).optional(),
   // For each coordinator, the tool contract its current conversation holds: the fingerprint and contract number
   // from its first board tool call, and the guide revision it read and was told to read.
   // A stamp the board cannot read is dropped rather than stopping the board.

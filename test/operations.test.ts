@@ -999,6 +999,45 @@ test("explicit coordinator replacement supports a Codex alias alongside native C
   expect(s.sessions.size).toBe(2);
 });
 
+test("fresh Gateway replacement requires the configured adapter and its advertised mode", async () => {
+  const s = scenario();
+  const expectedRoute = { provider: "llmgateway", model: "vendor/fixture-model", effort: "medium" };
+  s.activity.providers = [expectedRoute.provider];
+  const config = { providers: { llmgateway: { extends: "codex", models: [{id: expectedRoute.model}] } } };
+  const sdk = {
+    ...s.paseo, config: { get: async () => ({ config }) },
+    providers: { ...s.paseo.providers, listModels: async () => ({ models: [
+      { id: expectedRoute.model, label: "Fixture", thinkingOptions: [{ id: expectedRoute.effort }], isDefault: true },
+    ] }) },
+  };
+  const input = { expectedCoordinator: coordinator, expectedRoute, expectedModeId: "full-access",
+    replace: true, selection: "once", skipHandoff: true };
+  const preview = async () => (await s.call(operationState, {}, sdk)).catalog[0];
+  for (const modes of [[], [{ id: "auto-review", label: "Auto-review" }], [{ id: "allow-all", label: "Unrestricted" }]]) {
+    s.activity.modes = modes;
+    expect((await preview()).coordinatorMode).toBeNull();
+    await expect(s.call(setupCoordinator, input, sdk)).rejects.toThrow(/등급|권한 모드/);
+  }
+  s.activity.modes = [{id: "full-access", label: "Full access"}];
+  config.providers.llmgateway.extends = "unknown";
+  expect((await preview()).coordinatorMode).toBeNull();
+  await expect(s.call(setupCoordinator, input, sdk)).rejects.toThrow(/등급|권한 모드/);
+  config.providers.llmgateway.extends = "codex";
+  expect(await preview()).toMatchObject({ coordinatorAdapter: "codex", coordinatorMode: { id: "full-access" } });
+  const { expectedModeId, ...legacy } = input;
+  await expect(s.call(setupCoordinator, legacy, sdk)).rejects.toThrow("Full Access");
+  await expect(s.call(setupCoordinator, {...input, expectedModeId: "auto-review"}, sdk)).rejects.toThrow(/권한 모드|Full Access/);
+  expect(s.store.read().coordinator).toBe(coordinator);
+  expect(s.sessions.size).toBe(0);
+  const created = await s.call(setupCoordinator, input, sdk);
+  const session = s.sessions.get(created.sessionId);
+  expect(session?.config).toMatchObject({ provider: "llmgateway/vendor/fixture-model", thinkingOptionId: "medium", modeId: "full-access" });
+  expect(session).not.toHaveProperty("prompt");
+  expect(s.store.read().coordinator).toBe(created.sessionId);
+  expect(s.store.read().routing.M).toBeUndefined();
+  expect(s.sent).toEqual([]);
+});
+
 test("coordinator choices require tool injection and an enabled handoff tool", async () => {
   const s = scenario();
   s.activity.providers = ["codex", "alternate-codex"];
@@ -1112,6 +1151,24 @@ function replacementScenario() {
   const replace = {replace:true, expectedCoordinator:coordinator};
   return { ...s, picked, replace };
 }
+
+test("fresh replacement RPC honors the model pick and verifies tools before switching", async () => {
+  const s = replacementScenario();
+  const before = s.store.read();
+  const input = {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"once", skipHandoff:true};
+  s.runtime.supportsMcpServers = false;
+  await expect(s.call(setupCoordinator, input)).rejects.toThrow("도구 지원");
+  expect(s.store.read().coordinator).toBe(coordinator);
+  expect(s.store.read().pendingCoordinator).toBeUndefined();
+  s.runtime.supportsMcpServers = true;
+  const created = await s.call(setupCoordinator, input);
+  expect(s.sessions.get(created.sessionId)).not.toHaveProperty("prompt");
+  expect(s.sessions.get(created.sessionId)?.config).toMatchObject({provider:"claude/" + alternate.model, modeId:"auto"});
+  expect(s.store.read().createdCoordinator).toMatchObject({id:created.sessionId, skipHandoff:true});
+  expect(s.store.read().routing).toEqual(before.routing);
+  expect(s.store.read().routingRevision).toBe(before.routingRevision);
+  expect(s.sent).toEqual([]);
+});
 
 test("a model picked for one replacement is used without changing the saved routing", async () => {
   const s = replacementScenario();

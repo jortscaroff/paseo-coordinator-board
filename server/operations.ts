@@ -336,6 +336,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const result = await lifecycle.ensure(paseo, {
         expectedCoordinator: input.expectedCoordinator,
         replace: input.replace,
+        skipHandoff: input.skipHandoff,
         language: input.language,
         coordinatorAdapter: model?.coordinatorAdapter,
         config: { ...configForRoute(input.expectedRoute), modeId: mode.id }, verifyRoute,

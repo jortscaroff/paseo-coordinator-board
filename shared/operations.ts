@@ -76,6 +76,7 @@ export const setupCoordinator = defineRpc({
   name: "board.setup-coordinator",
   input: z.strictObject({
     replace: z.boolean(),
+    skipHandoff: z.boolean().optional(),
     expectedCoordinator: z.string().nullable(),
     expectedRoute: routeChoiceSchema,
     expectedModeId: z.string().min(1).optional(),

@@ -63,12 +63,16 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
   const setup = useRpc(setupCoordinator);
   const [picked, setPicked] = useState<RouteChoice | null>(null);
   const [remember, setRemember] = useState(false);
+  const [skipHandoff, setSkipHandoff] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
   const live = useRef(true), pending = useRef(false);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
-  useEffect(() => { setConfirm(false); setPicked(null); setRemember(false); }, [coordinator, openPicker]);
+  const resetReplacement = useCallback(() => {
+    setConfirm(false); setPicked(null); setRemember(false); setSkipHandoff(false);
+  }, []);
+  useEffect(resetReplacement, [coordinator, openPicker, resetReplacement]);
 
   const c = theme.colors;
   const current = data?.currentCoordinator?.id === coordinator ? data.currentCoordinator : null;
@@ -77,6 +81,7 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
   const target = choice ?? usual;
   const mode = data && target ? replacementMode(data, target.provider) : null;
   const blocked = disabled || busy || loading || !languageReady;
+  const freshLabel = t("인계 없이 새로 시작", "Start fresh without a handoff");
   const rememberLabel = t("다음 교체에도 이 모델을 기본으로 사용", "Use this model as the default for later replacements");
 
   async function replace() {
@@ -86,9 +91,10 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
     setBusy(true); setError(""); setNotice("");
     try {
       const result = await setup({ expectedCoordinator: coordinator, replace: true, expectedRoute: plan.route, expectedModeId: mode.id, language,
+        ...(skipHandoff ? { skipHandoff: true } : {}),
         ...(plan.selection ? { selection: plan.selection } : {}) });
       if (!live.current) return;
-      setConfirm(false); setPicked(null); setRemember(false);
+      resetReplacement();
       setNotice(result.pinFailed ? t("운영 세션을 연결했습니다. 사이드바 고정은 설정에서 다시 시도해 주세요.", "Coordinator connected. Retry sidebar pinning in Settings.")
         : result.defaultSaved === false ? t("운영 세션을 연결했습니다. 고른 모델을 기본값으로 저장하지는 못했습니다.", "Coordinator connected. The picked model could not be saved as the default.")
           : t("운영 세션을 연결했습니다.", "Coordinator session connected."));
@@ -114,9 +120,17 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
     {confirm && target && <Text accessibilityLiveRegion="polite" style={{ color: c.foreground }}>
       {t(`교체할 모델 · ${routeName(target, t)}`, `Replacing with ${routeName(target, t)}`)}{mode ? " · " + t(`도구 권한 · ${mode.label}`, `Tool permissions · ${mode.label}`) : ""}{"\n"}
       {t("새 운영 세션이 준비되면 담당자를 바꿉니다. 진행 중인 작업과 결정 카드는 유지됩니다.", "The new session takes over when ready. Current work and decisions stay on the board.")}{"\n"}
-      {t("새 세션은 보드에서 이전 코디네이터의 최근 기록과 열린 카드를 읽고 이어 갑니다.",
-        "The new session picks up from the previous coordinator's recent history and open cards on the board.")}
+      {skipHandoff
+        ? t("새 세션은 시작 메시지 없이 열리며 이전 대화나 열린 카드를 자동으로 읽지 않습니다.",
+          "The new session starts without a message and skips the previous conversation and open cards.")
+        : t("새 세션은 보드에서 이전 코디네이터의 최근 기록과 열린 카드를 읽고 이어 갑니다.",
+          "The new session picks up from the previous coordinator's recent history and open cards on the board.")}
     </Text>}
+    {confirm && target && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <Switch accessibilityRole="switch" accessibilityLabel={freshLabel} value={skipHandoff} disabled={blocked} onValueChange={setSkipHandoff}
+        trackColor={{ false: c.border, true: c.accent }} thumbColor={skipHandoff ? c.accentForeground : c.foregroundMuted} />
+      <Text onPress={blocked ? undefined : () => setSkipHandoff(!skipHandoff)} style={{ flexShrink: 1, color: c.foreground, fontSize: 13 }}>{freshLabel}</Text>
+    </View>}
     {confirm && choice && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <Switch accessibilityRole="switch" accessibilityLabel={rememberLabel} value={remember} disabled={blocked} onValueChange={setRemember}
         trackColor={{ false: c.border, true: c.accent }} thumbColor={remember ? c.accentForeground : c.foregroundMuted} />
@@ -125,9 +139,9 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
     <View style={wrap}>
       {!confirm && <Button theme={theme} label={t("새 코디네이터로 교체…", "Replace coordinator…")} disabled={blocked || !target || !mode} onPress={() => setConfirm(true)} />}
       {confirm && <Button theme={theme} selected={!blocked && !!target && !!mode} disabled={blocked || !target || !mode}
-        label={choice ? t("이 모델로 교체", "Replace with this model") : t("새 세션으로 교체", "Switch to new session")} onPress={() => void replace()} />}
+        label={skipHandoff ? t("새로 시작", "Start fresh") : choice ? t("이 모델로 교체", "Replace with this model") : t("새 세션으로 교체", "Switch to new session")} onPress={() => void replace()} />}
       {confirm && <Button theme={theme} disabled={busy} label={choice ? t("선택 취소", "Clear selection") : t("교체 취소", "Cancel replacement")}
-        onPress={() => { setConfirm(false); setPicked(null); setRemember(false); }} />}
+        onPress={resetReplacement} />}
       {extraAction?.(busy)}
     </View>
     {!!error && <Text accessibilityLiveRegion="polite" selectable style={{ color: c.statusDanger }}>{error}</Text>}

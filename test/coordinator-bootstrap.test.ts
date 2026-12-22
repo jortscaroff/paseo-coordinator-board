@@ -166,6 +166,64 @@ test("a failing card count still replaces, without the count line; host instruct
   expect(f.creations[0].prompt.endsWith("Read the start checklist.")).toBe(true);
 });
 
+const fresh = { ...start, expectedCoordinator: "old-coordinator", replace: true, skipHandoff: true };
+
+test("a fresh replacement skips both the opening turn and the card scan, even with host instructions", async () => {
+  let scans = 0;
+  const f = lifecycleSetup(async () => { scans++; return { decisions: 2, ledger: 1 }; });
+  writeFileSync(join(f.dir, bootstrapFileName), "Run the start checklist.");
+  f.prefs.change(s => setCoordinator(s, "old-coordinator"));
+  const result = await f.lifecycle.ensure(f.sdk, fresh);
+  expect(scans).toBe(0);
+  expect(f.creations).toHaveLength(1);
+  expect(f.creations[0]).not.toHaveProperty("prompt");
+  expect(f.creations[0].config.systemPrompt).toContain("plan_board_assignment");
+  expect(JSON.stringify(f.creations[0])).not.toContain("old-coordinator");
+  expect(JSON.stringify(f.creations[0])).not.toContain("start checklist");
+  expect(f.prefs.read().createdCoordinator).toMatchObject({ id: result.sessionId, previous: "old-coordinator", skipHandoff: true });
+  expect(f.archived).toEqual([]);
+  expect(f.sent).toEqual([]);
+});
+
+test("a lost fresh receipt survives a restart, and a stale handoff request cannot claim that session", async () => {
+  const f = lifecycleSetup();
+  f.prefs.change(s => setCoordinator(s, "old-coordinator"));
+  f.effects.afterCreate = async () => { throw new Error("receipt lost"); };
+  await expect(f.lifecycle.ensure(f.sdk, fresh)).rejects.toThrow("receipt lost");
+  const id = f.creations[0].agentId;
+  expect(f.prefs.read().coordinator).toBe("old-coordinator");
+  expect(f.prefs.read().pendingCoordinator).toMatchObject({ id, skipHandoff: true });
+  const restarted = new CoordinatorLifecycle(new PreferenceStore(join(f.dir, "scope.json")), join(f.dir, "operate"));
+  expect((await restarted.ensure(f.sdk, fresh)).sessionId).toBe(id);
+  expect(await restarted.ensure(f.sdk, fresh)).toMatchObject({ sessionId: id, reused: true });
+  await expect(restarted.ensure(f.sdk, { ...fresh, skipHandoff: false })).rejects.toThrow("바뀌었습니다");
+  expect(f.creations).toHaveLength(1);
+});
+
+test("a fresh request never adopts a pending session that was launched with a handoff", async () => {
+  const f = lifecycleSetup();
+  f.prefs.change(s => setCoordinator(s, "old-coordinator"));
+  f.effects.afterCreate = async () => { throw new Error("receipt lost"); };
+  const normal = { ...start, expectedCoordinator: "old-coordinator", replace: true };
+  await expect(f.lifecycle.ensure(f.sdk, normal)).rejects.toThrow("receipt lost");
+  expect(f.creations[0].prompt).toContain("old-coordinator");
+  f.effects.afterCreate = async () => {};
+  const result = await f.lifecycle.ensure(f.sdk, fresh);
+  expect(result.sessionId).not.toBe(f.creations[0].agentId);
+  expect(f.creations[1]).not.toHaveProperty("prompt");
+  const next = await f.lifecycle.ensure(f.sdk, { ...normal, expectedCoordinator: result.sessionId });
+  expect(f.creations[2].prompt).toContain(result.sessionId);
+  expect(f.prefs.read().coordinator).toBe(next.sessionId);
+  await expect(f.lifecycle.ensure(f.sdk, { ...fresh, expectedCoordinator: result.sessionId })).rejects.toThrow("바뀌었습니다");
+});
+
+test("the fresh option applies only to replacements", async () => {
+  const f = lifecycleSetup();
+  await expect(f.lifecycle.ensure(f.sdk, { ...start, skipHandoff: true })).rejects.toThrow("only when replacing");
+  await expect(f.lifecycle.ensure(f.sdk, { ...fresh, expectedCoordinator: null })).rejects.toThrow("only when replacing");
+  expect(f.creations).toHaveLength(0);
+});
+
 test("a first coordinator starts empty unless the host left start instructions", async () => {
   const empty = lifecycleSetup();
   await empty.lifecycle.ensure(empty.sdk, start);
@@ -178,12 +236,12 @@ test("a first coordinator starts empty unless the host left start instructions",
   expect(withFile.creations[0].prompt).not.toContain("ledger");
 });
 
-async function replaced() {
+async function replaced(skipHandoff = false) {
   const f = lifecycleSetup(async () => ({ decisions: 0, ledger: 0 }));
   // Outside the managed projects, like a coordinator in its operations folder.
   f.agents.set("old-coordinator", { id: "old-coordinator", workspaceId: "elsewhere", status: "idle", pendingPermissions: [], ...mine });
   f.prefs.change(s => setCoordinator(s, "old-coordinator"));
-  const result = await f.lifecycle.ensure(f.sdk, { ...start, expectedCoordinator: "old-coordinator", replace: true });
+  const result = await f.lifecycle.ensure(f.sdk, { ...start, expectedCoordinator: "old-coordinator", replace: true, skipHandoff });
   return { ...f, current: result.sessionId };
 }
 
@@ -259,8 +317,8 @@ test("a board tool called from the first prompt before the switch says it is not
   await expect(oldTool.execute({}, { paseo: f.sdk, agent: { id: "old-coordinator" } })).rejects.toThrow("해제");
 });
 
-async function handoverReader(timeline: (id: string) => Promise<unknown>) {
-  const f = await replaced();
+async function handoverReader(timeline: (id: string) => Promise<unknown>, skipHandoff = false) {
+  const f = await replaced(skipHandoff);
   let fetches = 0;
   f.sdk.agents.ref = ((ref) => (id: string) => ({ ...ref(id), timeline: { refetch: async () => { fetches++; return timeline(id); } } }))(f.sdk.agents.ref);
   let hook: any;
@@ -274,6 +332,17 @@ const oldRecord = async (id: string) => ({ epoch: id, entries: [
   { item: { type: "user_message", text: "Please watch PR 12." }, seqEnd: 1 },
   { item: { type: "assistant_message", text: "I will report when checks finish." }, seqEnd: 2 },
 ] });
+
+test("a fresh coordinator has no special transcript access, while the user can still archive the old session", async () => {
+  const f = await handoverReader(oldRecord, true);
+  await expect(f.read()).rejects.toThrow("관리 대상");
+  expect(f.fetches()).toBe(0);
+  expect(await f.lifecycle.retired(f.sdk)).toEqual({ id: "old-coordinator", archivable: true });
+  expect(f.archived).toEqual([]);
+  await f.lifecycle.archiveRetired(f.sdk, "old-coordinator");
+  expect(f.archived).toEqual(["old-coordinator"]);
+  expect(f.sent).toEqual([]);
+});
 
 test("a closed previous coordinator's record is fetched from Paseo even with nothing cached", async () => {
   const f = await handoverReader(oldRecord);

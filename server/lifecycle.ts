@@ -11,6 +11,7 @@ type Agent = NonNullable<Awaited<ReturnType<ReturnType<Sdk["agents"]["ref"]>["re
 type Pending = NonNullable<Preferences["pendingCoordinator"]>;
 type Start = {
   expectedCoordinator: string | null; replace: boolean; config: Pending["config"]; language?: Pending["language"];
+  skipHandoff?: boolean;
   verifyRoute?: (scope: Preferences) => void;
   coordinatorAdapter?: "claude" | "codex";
 };
@@ -146,15 +147,19 @@ export class CoordinatorLifecycle {
     });
   }
 
-  private async prepare(paseo: Sdk, { expectedCoordinator, replace, config, language = "ko", verifyRoute, coordinatorAdapter }: Start) {
+  private async prepare(paseo: Sdk, { expectedCoordinator, replace, skipHandoff = false, config, language = "ko", verifyRoute, coordinatorAdapter }: Start) {
     const scope = this.prefs.read();
     verifyRoute?.(scope);
     if (!scope.projects.length) throw new Error("먼저 관리할 프로젝트를 선택해 주세요.");
     const current = scope.coordinator;
-    // A repeated request asks for the same session again. A stale screen asking for another model is refused below.
+    if (skipHandoff && (!replace || !expectedCoordinator))
+      throw new Error("기존 코디네이터를 교체할 때만 인계를 건너뛸 수 있습니다. / You can skip the handoff only when replacing a coordinator.");
+    // A candidate may already have received its first prompt, even if the creation receipt was lost.
+    const sameStart = (candidate: Pending) => sameConfig(candidate.config, config)
+      && (candidate.skipHandoff ?? false) === skipHandoff;
     const repeated = current !== null && current !== expectedCoordinator
       && scope.createdCoordinator?.id === current && scope.createdCoordinator.previous === expectedCoordinator
-      && sameConfig(scope.createdCoordinator.config, config);
+      && sameStart(scope.createdCoordinator);
     if (current !== expectedCoordinator && !repeated) throw new Error(stale);
     if (current && (!replace || repeated)) {
       const existing = (await paseo.agents.ref(current).refresh())?.agent;
@@ -172,7 +177,7 @@ export class CoordinatorLifecycle {
           verifyRoute?.(s);
           if (!s.projects.length || s.coordinator !== current || s.pendingCoordinator) throw new Error(stale);
           setCoordinator(s, prepared.id);
-          s.createdCoordinator = { ...prepared, previous: current };
+          s.createdCoordinator = { ...prepared, previous: current, skipHandoff: undefined };
         });
         return { sessionId: prepared.id, workspaceId: prepared.workspaceId, reused: true };
       }
@@ -182,8 +187,9 @@ export class CoordinatorLifecycle {
     // adopt the exact same daemon session even if its creation receipt was lost.
     const saved = scope.pendingCoordinator;
     // Once a named folder exists, use it across devices with different board languages.
-    const pending: Pending = saved?.previous === current && sameConfig(saved.config, config) ? saved
-      : { id: randomUUID(), previous: current, config, language: prepared?.language ?? language };
+    const pending: Pending = saved?.previous === current && sameStart(saved) ? saved
+      : { id: randomUUID(), previous: current, config, language: prepared?.language ?? language,
+        ...(skipHandoff ? { skipHandoff: true } : {}) };
     this.prefs.change(s => {
       if (!s.projects.length || s.coordinator !== current || s.pendingCoordinator?.id !== saved?.id) throw new Error(stale);
       s.pendingCoordinator = pending;
@@ -202,8 +208,12 @@ export class CoordinatorLifecycle {
     requirePending(this.prefs.read());
     if (!snapshot) {
       // The handover rides in the creation request itself. No message goes to the old or the new session afterwards.
-      const openCards = pending.previous ? await this.countOpenCards(paseo) : null;
-      const prompt = coordinatorStartPrompt({ language, previous: pending.previous, openCards, extra: readBootstrapExtra(this.prefs.directory) });
+      // A fresh session has no opening turn, even on hosts with extra startup instructions.
+      const prompt = pending.skipHandoff ? null : coordinatorStartPrompt({
+        language, previous: pending.previous,
+        openCards: pending.previous ? await this.countOpenCards(paseo) : null,
+        extra: readBootstrapExtra(this.prefs.directory),
+      });
       requirePending(this.prefs.read());
       await workspace.agents.create({
         agentId: pending.id, idempotencyKey: pending.id,

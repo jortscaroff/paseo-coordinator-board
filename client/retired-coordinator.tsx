@@ -48,8 +48,8 @@ export function RetiredCoordinator({ theme, coordinator, open }: Props) {
     ? t("권한 요청을 기다리는 중이라 보관할 수 없습니다.", "Waiting on a permission request, so it cannot be archived.")
     : retired.reason === "running" ? t("아직 진행 중이라 보관할 수 없습니다. 끝난 뒤 다시 확인해 주세요.", "Still in progress, so it cannot be archived. Check again when it finishes.") : "";
   return <View style={{ gap: 6 }}>
-    <Text style={{ color: c.foregroundMuted }}>{t("교체한 뒤에도 옛 세션은 그대로 둡니다. 새 코디네이터가 옛 기록을 읽은 뒤 보관하세요.",
-      "The old session stays after a replacement. Archive it once the new coordinator has read its record.")}</Text>
+    <Text style={{ color: c.foregroundMuted }}>{t("옛 세션은 그대로 남습니다. 기록이 더 이상 필요하지 않을 때 보관하세요.",
+      "The previous session stays available. Archive it when you no longer need its history.")}</Text>
     <View style={{ ...wrap, alignItems: "center" }}>
       <Text selectable style={{ color: c.foreground }}>{t(`옛 코디네이터 ${short}`, `Previous coordinator ${short}`)}</Text>
       {open && <SessionChip theme={theme} label={t("열기", "Open")} accessibilityLabel={t(`옛 코디네이터 ${retired.id} 열기`, `Open previous coordinator ${retired.id}`)}
