@@ -172,6 +172,8 @@ Paseo에 Codex 계정별 프로필이 있다면 후보마다 사용할 계정의
 
 호스트의 스케줄러에서 관리 프로젝트의 `projectId`와 연결된 Linux 호스트의 `serverId`로 `board.worker-watch-tick`을 호출하면 보드 화면을 닫아도 원격 작업을 확인할 수 있습니다. 작업이 끝났거나 실행기 응답 스트림이 멎었을 때, 또는 상한 때문에 거절된 배정을 다시 시도할 수 있을 때 배정을 맡은 코디네이터에게 알립니다. 호출 결과에는 확인 상태와 확인한 작업 수, 전송한 알림 수가 담깁니다.
 
+새 배정은 `board_action`에서 `action: "plan_board_assignment"`와 `input.sessionView: "compact"`로 조회하세요. `sessions`에서 작업 중인 세션, 알려진 담당자, 오류와 판단 요청을 확인하세요. `closedForReview`는 앞서 대기 상태로 분류했더라도 완료 표시가 남은 종료 세션의 식별자와 제목을 보관합니다. 완료 표시만으로 검증을 마치지 마세요. `omittedClosed`는 나머지 생략한 기록 수입니다. 이전 담당자를 찾거나 담당자가 모호하면 `sessionView: "all"`로 조회하세요. 도구를 직접 부르거나 보기를 생략하면 범위 내 전체 목록을 반환합니다. 리비전은 보기별로 보관하세요.
+
 배정 계획을 반복해서 읽을 때는 `board_action`에서 `plan_board_assignment`에 `incremental: {}`를 전달하고 전체 계획과 리비전을 보관하세요. 같은 프로젝트와 호스트 조건에서 이전 계획이 대화에 남아 있으면 `incremental: {"baseRevision":"<revision>"}`로 변경분을 받습니다. 보드는 매번 경로, 배정 위치, 호스트 지시를 확인하고, 대화가 이어지는지 확인할 수 없으면 전체 계획을 보냅니다. 배정에는 최대 64 KiB의 UTF-8 문서인 `coordinator-start.md` 전체를 사용합니다. 파일을 읽을 수 없거나 제한을 넘으면 배정을 멈추고, 내용이 달라지면 계획을 다시 조회해야 합니다. 같은 방식으로 `assign_board_worker`의 `job.taskKind`에 `lookup`, `execution`, `implementation`, `diagnosis`, `review`, `design` 중 하나를 적으면 영수증에 등급과 경로와 함께 남습니다.
 
 담당 로컬 작업자, 작업자의 백그라운드 항목, 워크스페이스 명령 또는 PR 결과를 기다릴 때는 `board_action`에서 `wait_for_board_event`를 호출하세요. 관리 프로젝트, 같은 요청에 다시 쓸 키, 앞으로 7일 이내의 UTC 기한, 대상을 지정합니다. PR은 현재 헤드 커밋을 고정하세요. 명령은 반환된 `job.cwd`에서 기존 큐 래퍼를 유지한 채 `node <job.runner> <job.ticket> -- PROGRAM ARGS`로 실행합니다. `watching`을 받으면 턴을 마치세요. 보드는 결과를 저장하고 담당 코디네이터가 입력을 받을 수 있을 때 알립니다. 백그라운드 항목이 사라졌다는 알림에는 종료 코드가 없습니다. 완료 판단에는 원래 로그, 검사 결과, 필수 산출물을 확인하세요. 대기 ID로 `status` 또는 `cancel`을 호출할 수 있습니다.

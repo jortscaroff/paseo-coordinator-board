@@ -201,6 +201,26 @@ export class TrackedDecisionStore {
     return owners.size ? (owners.size === 1 ? [...owners][0] : null) : coordinator;
   }
 
+  // A plan needs owner IDs only. Do not reconcile receipts or load session timelines here.
+  pendingSessionIds(selected: Set<string>): Set<string> | null {
+    const {status, rows} = this.load(selected);
+    if (status !== "ok" && status !== "absent") return null;
+    const records = this.recorded();
+    if (!records) return null;
+    const ids = new Set<string>();
+    for (const {key, fingerprint, item} of rows.values()) {
+      const saved = records.get(receiptKey(key, fingerprint));
+      if (saved && !saved.pending && !saved.queue) continue;
+      if (item.sessionId) ids.add(item.sessionId);
+      if (item.sessionMatch) ids.add(item.sessionMatch.sessionId);
+      if (item.sourceCoordinatorId) ids.add(item.sourceCoordinatorId);
+    }
+    for (const record of records.values()) {
+      if ((record.pending || record.queue) && record.recipientId) ids.add(record.recipientId);
+    }
+    return ids;
+  }
+
   // Ledger cards that name this session on another host.
   ownerHints(selected: Set<string>, sessionId: string): OwnerHint[] {
     const {rows} = this.load(selected);

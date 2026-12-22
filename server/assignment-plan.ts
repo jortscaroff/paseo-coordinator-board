@@ -1,6 +1,70 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { validConversationId } from "../shared/coordinator-tools";
+import type { SessionRow } from "../shared/contract";
+import { BoardWaitStore, pending } from "./board-wait-store";
+import { closedPlanState } from "./discovery";
+import { NoteStore } from "./notes";
+import type { Preferences } from "./preferences";
+import { pendingDecisionSessions } from "./session-decisions";
+import type { TrackedDecisionStore } from "./tracked-decisions";
+
+type ReviewReference = { id: string; title: string; projectId?: string };
+
+// The caller applies project and membership checks before counting anything.
+export function compactAssignmentSessions(
+  rows: SessionRow[], scope: Preferences, directory: string,
+  tracked?: Pick<TrackedDecisionStore, "pendingSessionIds">, selectedProject?: string,
+) {
+  const complete = { sessions: rows, omittedClosed: 0, closedForReview: [] as ReviewReference[] };
+  const candidates = new Set(rows.filter(closedPlanState).map(row => row.id));
+  if (!candidates.size) return complete;
+  try {
+    const keep = pendingDecisionSessions(scope);
+    if (tracked) {
+      const owners = tracked.pendingSessionIds(new Set(selectedProject ? [selectedProject] : scope.projects));
+      if (!owners) return complete;
+      for (const id of owners) keep.add(id);
+    }
+    for (const {input} of Object.values(scope.queuedDecisions)) {
+      keep.add(input.sessionId);
+      keep.add(input.recipientId);
+    }
+    for (const {ownerSessionId} of Object.values(scope.pullJudgments)) if (ownerSessionId) keep.add(ownerSessionId);
+    for (const {recipientId} of Object.values(scope.pullChangeRequests)) keep.add(recipientId);
+    for (const wait of new BoardWaitStore(directory).all()) {
+      if ((pending(wait) || wait.status === "unconfirmed") && "workerId" in wait.target) keep.add(wait.target.workerId);
+    }
+    const notes = new NoteStore(join(directory, "notes.json")).visible(candidates);
+    const sessions: SessionRow[] = [];
+    const closedForReview: ReviewReference[] = [];
+    let omittedClosed = 0;
+    for (const row of rows) {
+      const {id, title, projectId} = row;
+      const state = closedPlanState(row);
+      const receipt = scope.dispatchReceipts[id];
+      const judgment = scope.judgments[id];
+      const note = notes[id];
+      if (!state || keep.has(id) || id === scope.coordinator || row.serverId || row.sourceProjectId || scope.sessionLinks[id] ||
+          row.nativePending || row.stoppedOnError || row.decision || row.keptQuestion || row.needsCoordinator ||
+          scope.workerWatches[id] || scope.raisedQuestions[id]?.questions.length || scope.factCycle?.candidates[id] ||
+          (receipt && !receipt.delivered) || (judgment && (judgment.kind !== "idle" || judgment.projectId !== projectId)) ||
+          (note && (note.kind === "review" || note.kind === "question" || (note.kind === "done" && note.origin === "agent")))) {
+        sessions.push(row);
+      } else if (state === "finished") {
+        // An old idle judgment may refer to a different turn. Keep the latest result discoverable.
+        closedForReview.push(selectedProject ? { id, title } : { id, title, projectId });
+      } else {
+        omittedClosed++;
+      }
+    }
+    return { sessions, omittedClosed, closedForReview };
+  } catch {
+    // An unreadable ledger cannot establish that an owner is safe to omit.
+    return complete;
+  }
+}
 
 type Plan = Readonly<Record<string, unknown>>;
 type PlanTrace = { session: string; epoch: string; start: number; end: number; compactedAt: number };

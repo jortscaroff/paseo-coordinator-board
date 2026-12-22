@@ -69,13 +69,20 @@ function observedState(agent: Entry["agent"], includeToolTitles: boolean): Pick<
   return { lane: "unknown", detail: "세션 상태 미확인" };
 }
 
+// This hint belongs only to the exact local observation. A linked or remote copy
+// without it stays visible. Neither the wire contract nor the UI needs the hint.
+const resting = new WeakMap<SessionRow, "quiet" | "finished">();
+export function closedPlanState(row: SessionRow) {
+  return row.status === "closed" ? resting.get(row) : undefined;
+}
+
 export function sessionRow(agent: Entry["agent"], project: Entry["project"] | null, workspace?: Workspace, { includeToolTitles = false } = {}): SessionRow {
   const work = workspace && !workspace.internal ? workspacePull(workspace) : undefined;
   const permission = permissionVersion(agent);
   const state = observedState(agent, includeToolTitles);
   const waitingSince = state.lane === "review" ? agent.attentionTimestamp || agent.updatedAt
     : state.lane === "idle" ? agent.updatedAt : undefined;
-  return {
+  const row: SessionRow = {
     ...(work ? { workspacePull: work } : {}),
     id: agent.id,
     title: agent.title?.trim() || `세션 ${agent.id.slice(0, 8)}`,
@@ -94,6 +101,12 @@ export function sessionRow(agent: Entry["agent"], project: Entry["project"] | nu
     ...(permission ? { permissionVersion: permission } : {}),
     ...(agent.status === "error" || agent.attentionReason === "error" ? { stoppedOnError: true as const } : {}),
   };
+  if (agent.status === "closed" && !agent.activeTurn && !agent.backgroundWork?.count && !("waitingOn" in agent && agent.waitingOn) &&
+      !agent.lastError && !state.nativePending && !agent.pendingPermissions.length) {
+    if (state.lane === "idle" && !agent.attentionReason) resting.set(row, "quiet");
+    if (state.lane === "review" && agent.attentionReason === "finished") resting.set(row, "finished");
+  }
+  return row;
 }
 
 export async function discoverSessions(paseo: Pick<Sdk, "agents" | "workspaces">): Promise<SessionRow[]> {

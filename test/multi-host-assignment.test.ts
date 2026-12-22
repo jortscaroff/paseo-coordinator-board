@@ -38,7 +38,7 @@ const unsupportedSteer = "Update the Paseo host to steer a running turn from an 
 
 type Agent = {
   id: string; workspaceId: string; title: string; status: string; pendingPermissions: { id: string; title: string; kind?: "tool" }[];
-  labels?: Record<string, string>; attentionReason?: string;
+  labels?: Record<string, string>; attentionReason?: string; backgroundWork?: { count: number };
   updatedAt: string; currentModeId?: string; metadata?: Record<string, unknown>; archivedAt?: string;
 };
 type Create = { agentId: string; config: { provider: string; modeId?: string }; title: string;
@@ -350,7 +350,43 @@ test("a previous turn finishing during an outstanding plan cannot arm dispatch i
   await expect(s.assign(s.job)).resolves.toMatchObject({ grade: "C" });
 });
 
-test("only a retained current assignment plan can produce a delta and arm this turn's dispatch", async () => {
+test("compact assignment plans preserve active work and decisions, count only scoped history and leave full plans intact", async () => {
+  const s = scenario();
+  const other = { ...s.mac.workspace, projectId: "other", id: "elsewhere" };
+  s.mac.sdk.workspaces.list = async () => page([s.mac.workspace, other]);
+  s.store.change(scope => {
+    scope.projects.push(other.projectId);
+    scope.judgments.review = { projectId, kind: "review", text: "Review the result.", evidenceId: "latest" };
+  });
+  s.mac.add("out-of-scope", "closed", { workspaceId: other.id });
+  s.mac.add("other-result", "closed", { workspaceId: other.id, attentionReason: "finished" });
+  s.mac.add("history", "closed");
+  s.mac.add("unread", "closed", { title: "Result to inspect", attentionReason: "finished" });
+  s.mac.add("review", "closed", { attentionReason: "finished" });
+  s.mac.add("needs-answer", "closed", { pendingPermissions: [{ id: "ask", title: "Permission needed" }] });
+  s.mac.add("background", "closed", { backgroundWork: { count: 1 } });
+  s.mac.add("failed", "closed", { attentionReason: "error" });
+  s.mac.add("error", "error");
+  s.mac.add("idle");
+  writeFileSync(join(s.dir, bootstrapFileName), "Check the host rules.");
+  const read = (sessionView?: string) => s.action("plan_board_assignment", { projectId, sessionView });
+  const original = await s.plan();
+  const { sessions, ...unchanged } = original;
+  expect(sessions.map((row: { id: string }) => row.id).sort()).toEqual([
+    coordinator, "mac-one", "mac-two", "history", "unread", "review", "needs-answer", "background", "failed", "error", "idle",
+  ].sort());
+  const { sessions: visible, closedForReview, omittedClosed, ...rest } = await read("compact");
+  expect(rest).toEqual(unchanged);
+  expect(omittedClosed).toBe(1);
+  expect(closedForReview).toMatchObject([{ id: "unread", title: "Result to inspect" }]);
+  expect(visible).toEqual(sessions.filter((row: { id: string }) => row.id !== "history" && row.id !== "unread"));
+  expect(await read("all")).toEqual(original);
+  expect(await read()).toEqual(original);
+  await expect(read("invalid")).rejects.toThrow(/sessionView/);
+  await expect(s.plan({ sessionView: "compact" })).rejects.toThrow(/sessionView/);
+});
+
+function versionedScenario() {
   const s = scenario();
   const path = join(s.store.directory, bootstrapFileName);
   writeFileSync(path, "Read all host rules.");
@@ -371,6 +407,47 @@ test("only a retained current assignment plan can produce a delta and arm this t
   const preview = (baseRevision?: string, more = {}) => s.action("plan_board_assignment", {
     projectId, incremental: baseRevision ? { baseRevision } : {}, ...more,
   }, sdk);
+  return { s, path, trace, sdk, preview };
+}
+
+function applySessions(previous: unknown[], change: { set: unknown[] } | { parts: ({ copy: [number, number] } | { rows: unknown[] })[] }) {
+  if ("set" in change) return change.set;
+  return change.parts.flatMap(part => "rows" in part ? part.rows : previous.slice(part.copy[0], part.copy[0] + part.copy[1]));
+}
+
+test("compact and full plans retain independent bases through close, reopen and compaction", async () => {
+  const { s, preview, trace } = versionedScenario();
+  const compact = (revision?: string) => preview(revision, { sessionView: "compact" });
+  const worker = s.mac.add("worker", "idle");
+  const first = await compact();
+  expect(first.kind).toBe("full");
+  const full = await preview(first.revision, { sessionView: "all" });
+  expect(full.kind).toBe("full");
+  expect(full.plan).toEqual(await s.plan());
+
+  worker.status = "closed";
+  const closed = await compact(first.revision);
+  expect(closed).toMatchObject({ kind: "delta", baseRevision: first.revision, changes: { omittedClosed: { set: 1 } } });
+  const all = await preview(full.revision);
+  expect(all).toMatchObject({ kind: "delta", baseRevision: full.revision });
+  const remaining = applySessions(first.plan.sessions, closed.changes.sessions);
+  expect(remaining).toEqual(first.plan.sessions.filter((row: { id: string }) => row.id !== worker.id));
+  expect(applySessions(full.plan.sessions, all.changes.sessions)).toEqual((await s.plan()).sessions);
+  worker.status = "idle";
+  const reopened = await compact(closed.revision);
+  expect(reopened).toMatchObject({ kind: "delta", baseRevision: closed.revision, changes: { omittedClosed: { set: 0 } } });
+  expect(applySessions(remaining, reopened.changes.sessions)).toEqual(first.plan.sessions);
+
+  const wrongView = await compact(all.revision);
+  expect(wrongView.kind).toBe("full");
+  expect(wrongView.plan).toEqual(first.plan);
+  trace.seq++;
+  trace.compact = true;
+  expect((await compact(wrongView.revision)).kind).toBe("full");
+});
+
+test("only a retained current assignment plan can produce a delta and arm this turn's dispatch", async () => {
+  const { s, path, trace, sdk, preview } = versionedScenario();
   const first = await preview();
   expect(first.kind).toBe("full");
   expect(first.plan).toEqual(await s.plan());

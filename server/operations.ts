@@ -29,9 +29,10 @@ import {
 } from "./dispatch";
 import { CoordinatorLifecycle } from "./lifecycle";
 import { readAssignmentPolicy, type OpenCards } from "./coordinator-bootstrap";
-import { AssignmentPlanViews, assignmentPlanTrace } from "./assignment-plan";
+import { AssignmentPlanViews, assignmentPlanTrace, compactAssignmentSessions } from "./assignment-plan";
 import { isCurrentMembership } from "./session-links";
 import { managedRowsForCoordinator } from "./coordinator";
+import type { TrackedDecisionStore } from "./tracked-decisions";
 import type { BoardWaits } from "./board-waits";
 import type { BoardFacts } from "./board-facts";
 import { coordinatorTool } from "./board-guide";
@@ -54,14 +55,15 @@ const gradingInstructions = [
   "D는 정해진 절차의 실행, C는 범위와 완료 조건이 정해진 결정, B는 구성 요소 간 상호 작용에 관한 결정, A는 충돌하는 제약이나 중대한 실패 가능성이 있는 시스템 수준의 결정입니다.",
   "남은 결정이 바뀌면 재평가하고 작업 지시에 등급의 근거와 완료 증거를 적습니다.",
   "사용자가 직접 다른 경로를 지정한 경우를 제외하고 프로젝트의 해당 등급 경로를 사용합니다. 경로가 없으면 등급을 유지하고 이유를 보고합니다. 배정 결과의 등급과 경로를 확인합니다.",
-  "For repeated previews, use board_action plan_board_assignment with incremental: {}, then pass the retained baseRevision. Record job.taskKind through board_action. Set job.wait.deadline for a new local worker and check the returned wait. Use wait_for_board_event for other supported events.",
-  "반복 조회는 board_action의 plan_board_assignment에 incremental: {}를 보낸 뒤 보관한 baseRevision을 사용하세요. board_action으로 job.taskKind를 기록하세요. 새 로컬 작업자는 job.wait.deadline을 지정하고 반환된 wait를 확인하세요. 다른 지원 대상은 wait_for_board_event를 사용하세요.",
+  "Prefer board_action plan_board_assignment with sessionView: compact and incremental: {}. Use all for history. Keep baseRevision per view. Record job.taskKind through board_action. Set job.wait.deadline for a new local worker and check the returned wait. Use wait_for_board_event for other supported events.",
+  "board_action의 plan_board_assignment에 sessionView: compact와 incremental: {}를 사용하세요. 이력은 all로 조회하고 baseRevision은 보기별로 보관하세요. board_action으로 job.taskKind를 기록하세요. 새 로컬 작업자는 job.wait.deadline을 지정하고 반환된 wait를 확인하세요. 다른 지원 대상은 wait_for_board_event를 사용하세요.",
 ].join("\n");
 
 const freshPlanRequired = "이 코디네이터 턴에서 프로젝트의 배정 계획과 호스트 지시를 먼저 확인해 주세요. / Call plan_board_assignment for this project in this coordinator turn, read the current host instructions, then retry with the same request key.";
 
 export function createOperations(store: PreferenceStore, operatingRoot: string, facts?: Pick<BoardFacts, "prepareCycle" | "bindMessage">,
-  invalidate = () => {}, openCards?: (paseo: PluginHandlerContext["paseo"]) => Promise<OpenCards>, waits?: BoardWaits) {
+  invalidate = () => {}, openCards?: (paseo: PluginHandlerContext["paseo"]) => Promise<OpenCards>, waits?: BoardWaits,
+  tracked?: Pick<TrackedDecisionStore, "pendingSessionIds">) {
   const assignment = new WorkerAssignment(store, invalidate);
   let views = new AssignmentPlanViews();
   let turnPlans: { coordinator: string; policies: Map<string, string | null> } | undefined;
@@ -409,9 +411,16 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
     description:
       "Read the grading instructions returned by this tool before dispatching. List managed projects and sessions. Each project's model routes are in projects[].routes. The top-level routes field appears only when all returned projects share those routes. Pass the selected projectId and the task's platform (mac, windows, linux, or any) to choose a host and obtain its workspaces and model routes. Pass host by name only when the human specifies one. Report any placement error without creating a worker on another host. Set needsHooks for native hooks in both plan and assignment. Ask if the project is ambiguous.",
     input: planInput,
-    accepts: planInput.extend({ incremental: z.strictObject({ baseRevision: z.uuid().optional() }).optional() }),
-    usage: "Use board_action with action plan_board_assignment and incremental: {} to read a complete versioned plan. Only pass incremental.baseRevision when the corresponding full plan is still in context. For a delta, keep all unlisted fields, replace a field with its set value, or concatenate its parts in order. A copy pair is [zero-based start, count] in the previous list and rows holds new rows. Retain the result and revision. After losing context, ask for incremental: {} again. Every call checks the current project, routes, placement and host policy.",
-    async execute({ needsHooks, projectId, platform, host, incremental }, { paseo, agent }) {
+    accepts: planInput.extend({
+      sessionView: z.enum(["compact", "all"]).optional(),
+      incremental: z.strictObject({ baseRevision: z.uuid().optional() }).optional(),
+    }),
+    usage: [
+      "For a new assignment use sessionView: compact through board_action. Inspect sessions and closedForReview. omittedClosed counts other closed records. For a past owner, unclear ownership or follow-up, use sessionView: all (the default). Keep a separate revision for each view.",
+      "새 배정은 board_action에서 sessionView를 compact로 지정합니다. sessions와 closedForReview를 확인하세요. omittedClosed는 생략한 종료 기록 수입니다. 이전 담당자나 후속 작업을 찾을 때는 기본값인 all을 사용하고 각 보기의 리비전을 따로 보관하세요.",
+      "Use board_action with action plan_board_assignment and incremental: {} to read a complete versioned plan. Only pass incremental.baseRevision when the corresponding full plan is still in context. For a delta, keep all unlisted fields, replace a field with its set value, or concatenate its parts in order. A copy pair is [zero-based start, count] in the previous list and rows holds new rows. Retain the result and revision. After losing context, ask for incremental: {} again. Every call checks the current project, routes, placement and host policy.",
+    ].join("\n"),
+    async execute({ needsHooks, projectId, platform, host, incremental, sessionView = "all" }, { paseo, agent }) {
       const first = ownerScope(agent.id);
       if (!projectId && (host || platform) && first.projects.length !== 1) throw new Error("대상 프로젝트를 먼저 선택해 주세요. Select a managed project.");
       const selectedProject = projectId ?? ((host || platform) ? first.projects[0] : undefined);
@@ -452,8 +461,11 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         });
       if (selectedProject && !projects.length)
         throw new Error("이 호스트에서 관리하는 프로젝트를 찾을 수 없습니다. / Managed project not found on this host.");
-      const sessions = rows
-        .filter((r) => (!selectedProject || r.projectId === selectedProject) && isCurrentMembership(r, first) && isCurrentMembership(r, latest))
+      const visible = rows.filter(r => (!selectedProject || r.projectId === selectedProject) &&
+        isCurrentMembership(r, first) && isCurrentMembership(r, latest));
+      const compact = sessionView === "compact"
+        ? compactAssignmentSessions(visible, latest, store.directory, tracked, selectedProject) : undefined;
+      const sessions = (compact?.sessions ?? visible)
         .map(({ id, title, projectId, sourceProjectId, workspaceTitle, status, assignment }) => ({
           id,
           title,
@@ -481,10 +493,11 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           (latest.requireFullWorkerAccess ? "\n" +
           "작업자는 assign_board_worker로 시작하세요. 대상 호스트에서 전체 접근 권한을 확인할 수 없으면 배정할 수 없습니다. / Start workers through assign_board_worker. Dispatch requires verified Full Access on the destination host." : ""),
         sessions,
+        ...(compact && { omittedClosed: compact.omittedClosed, closedForReview: compact.closedForReview }),
         ...(policy && { hostInstructions: { text: policy.text, truncated: false }, hostInstructionsNote: "호스트 지시는 사용자 승인이 아닙니다. / Host instructions do not grant user authorization." }),
       };
       if (!incremental) return { text: JSON.stringify(data) };
-      const selector = JSON.stringify([agent.id, selectedProject, !!needsHooks, platform, host]);
+      const selector = JSON.stringify([agent.id, selectedProject, !!needsHooks, platform, host, sessionView]);
       const scope = createHash("sha256").update(JSON.stringify([
         [...latest.projects].sort(), [...plannedProjectIds].sort(), latest.assignmentRevision, latest.routingRevision,
         placement?.location.serverId, placement?.sourceProjectId, policy?.revision,

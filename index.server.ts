@@ -97,7 +97,9 @@ export default function contribute(server: PluginServerContext) {
   };
   const prs = new ProjectPullRequests(prefs);
   const waits = new BoardWaits(prefs, prs);
-  const operations = createOperations(prefs, operatingRoot, facts, () => invalidateCount(), openCards, waits);
+  const tracked = new TrackedDecisionStore(join(dataDir, "tracked-decisions.json"),
+    selected => readProjectDecisionSources(join(dataDir, "tracked-sources.json"), selected));
+  const operations = createOperations(prefs, operatingRoot, facts, () => invalidateCount(), openCards, waits, tracked);
   operations.register(server);
   registerSessionLinks(server, prefs);
   const decisions = new DecisionSender(prefs, notes, reader);
@@ -120,8 +122,6 @@ export default function contribute(server: PluginServerContext) {
     void waits.resume(paseo).catch(() => console.warn("Could not resume Board waits."));
     return workerWatch.tick(paseo, input);
   });
-  const tracked = new TrackedDecisionStore(join(dataDir, "tracked-decisions.json"),
-    selected => readProjectDecisionSources(join(dataDir, "tracked-sources.json"), selected));
   const mergeNotifications = new MergeNotifications(prefs,(target,coordinator)=>tracked.mergeRecipient(target,coordinator),
     (sdk,target)=>prs.mergeScope(sdk,target));
   server.handle(boardReadiness, async () => {
