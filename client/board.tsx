@@ -1,3 +1,4 @@
+import { settingsHint, useSettingsShortcut } from "./settings-shortcut";
 import { ParallelWaitSetting, QueuedAnswer } from "./queued-answer";
 import type { BoardReadiness } from "../shared/readiness";
 import { historySessionLinks, type HistoryLinks } from "./history-sessions";
@@ -63,6 +64,7 @@ import type { BoardTasksView, ImportOpenPullTasksInput, ImportOpenPullTasksResul
 type Actions = { sessionHostLabel?: string; coordinator?: string | null; onCoordinator?: (id: string | null) => void; changing?: boolean; onOpen?: (id: string) => void; onEdit: (id: string) => void };
 
 export type BoardViewProps = Actions & {
+  initialSettings?: boolean;
   theme: Theme; layout: PluginScreenProps["layout"]; hostLabel: string; hostId: string; onOpenHostSession?: (serverId: string, agentId: string) => void;
   readiness?: BoardReadiness | null; snapshot: Snapshot | null; error: string | null; loading: boolean; updatedAt: Date | null;
   tasksView?: BoardTasksView | null;
@@ -71,13 +73,13 @@ export type BoardViewProps = Actions & {
   onRefresh: () => void; onProject?: (id: string, enabled: boolean) => void;
 };
 
-export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImportOpenPulls, theme, layout, hostLabel, hostId, onOpenHostSession, error, loading, updatedAt, onRefresh, onProject, ...actions }: BoardViewProps) {
+export function BoardView({ initialSettings = false, snapshot, readiness, tasksView, onSaveTask, onImportOpenPulls, theme, layout, hostLabel, hostId, onOpenHostSession, error, loading, updatedAt, onRefresh, onProject, ...actions }: BoardViewProps) {
   const { t, language } = useBoardLanguage();
   const { human, projects } = useMemo(() => snapshot ? projectCards(snapshot) : { human: [], projects: [] }, [snapshot]);
   const activeProjects = useMemo(() => snapshot?.projects.filter(p => !p.missing) ?? [], [snapshot?.projects]);
   const projectGroups = useMemo(() => groupProjects(activeProjects), [activeProjects]);
   const pullRequests = snapshot?.pullRequests;
-  const [settings, setSettings] = useState(false);
+  const [settings, setSettings] = useState(initialSettings);
   const {groups: peers, hosts: peerHosts, loading: peersLoading} = useRemoteRunning({id:hostId ?? "",label:hostLabel}, activeProjects, pullRequests?.projects ?? [], !!hostId && !settings);
   const assigned = new Set(snapshot?.sessions.filter(row => row.serverId).map(row => JSON.stringify([row.serverId, row.id])));
   const sortedRecords = useMemo(() => {
@@ -242,6 +244,13 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
   const coordinatorOpens = !reach || opensSession(reach.state);
   const openCoordinator = coordinatorId && actions.onOpen && coordinatorOpens ? () => actions.onOpen?.(coordinatorId) : undefined;
   const scroll = useRef<ScrollView>(null);
+  function showSettings(visible: boolean) {
+    setSettings(visible);
+    setManage(false);
+    setPickSession(false);
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  }
+  useSettingsShortcut(() => { if (!settings) showSettings(true); });
   const [replaceOpen, setReplaceOpen] = useState(false);
   const showBanner = () => scroll.current?.scrollTo({ y: 0, animated: true });
   function startReplace() {
@@ -496,11 +505,8 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
         {!settings && configured && coordinatorId && <Button theme={theme} label={t("코디네이터 실행기 변경", "Change coordinator provider")}
           expanded={replaceOpen} onPress={() => { if (replaceOpen) setReplaceOpen(false); else startReplace(); }} />}
         {!settings && <Button theme={theme} label={loading ? t("조회 중…", "Refreshing…") : t("새로 고침", "Refresh")} onPress={onRefresh} disabled={loading} />}
-        <Button theme={theme} label={settings ? t("보드로 돌아가기", "Back to board") : t("설정", "Settings")} onPress={() => {
-          // The button stays on screen while the board scrolls, so the other view opens at its top, not mid-way.
-          setSettings(!settings); setManage(false); setPickSession(false);
-          scroll.current?.scrollTo({ y: 0, animated: false });
-        }} />
+        <Button theme={theme} label={settings ? t("보드로 돌아가기", "Back to board") : t("설정", "Settings") + settingsHint}
+          onPress={() => showSettings(!settings)} />
       </View>
       {/* The details open under their toggle, which stays at the top, so they show wherever the board is scrolled. */}
       {!!error && showError && <ScrollView style={{ maxHeight: 160 }}>

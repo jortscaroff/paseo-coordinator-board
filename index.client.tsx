@@ -1,3 +1,4 @@
+import { useSettingsShortcut } from "./client/settings-shortcut";
 import { boardReadiness, type BoardReadiness } from "./shared/readiness";
 import { DecisionBadge, publishDecisionCount } from "./client/decision-badge";
 import { decisionCount } from "./shared/decision-count";
@@ -18,7 +19,7 @@ import { BoardReplyMessageView, ChatQuestionMessage } from "./client/chat-questi
 import { BOARD_REPLY_KIND, boardReplyItem, boardReplyMessageSchema, CHAT_QUESTION_KIND, chatQuestionItem, chatQuestionSchema } from "./shared/chat-question";
 import type { NoteInput, Snapshot } from "./client/model";
 
-function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
+function HostBoard({ params, host, theme, layout, navigation }: PluginScreenProps) {
   const getBoard = useRpc(boardSnapshot);
   const getTasks = useRpc(boardTasks);
   const saveTaskRpc = useRpc(saveBoardTask);
@@ -118,7 +119,7 @@ function HostBoard({ host, theme, layout, navigation }: PluginScreenProps) {
   };
   const session = editing && snapshot?.sessions.find((row) => row.id === editing);
   return <>
-    <BoardView hostId={host.id} hostLabel={host.label} onOpenHostSession={navigation ? (serverId, agentId) => navigation.openAgent({ serverId, agentId }) : undefined} layout={layout} theme={theme} snapshot={snapshot} readiness={readiness} tasksView={tasksView} onSaveTask={onSaveTask} onImportOpenPulls={onImportOpenPulls} loading={loading} updatedAt={updatedAt} error={scopeError || error}
+    <BoardView initialSettings={params?.view === "settings"} hostId={host.id} hostLabel={host.label} onOpenHostSession={navigation ? (serverId, agentId) => navigation.openAgent({ serverId, agentId }) : undefined} layout={layout} theme={theme} snapshot={snapshot} readiness={readiness} tasksView={tasksView} onSaveTask={onSaveTask} onImportOpenPulls={onImportOpenPulls} loading={loading} updatedAt={updatedAt} error={scopeError || error}
       changing={changing} coordinator={snapshot?.coordinator}
       onProject={(projectId, enabled) => void updateScope({kind: "project", projectId, enabled})}
       onCoordinator={sessionId => void updateScope({kind: "coordinator", sessionId})}
@@ -140,6 +141,8 @@ const englishBoardTitle = "Session Coordinator Board";
 
 function LocalSidebarItem({ host, theme, currentScreen, openScreen }: PluginSidebarItemProps) {
   const { language, t } = useBoardLanguage();
+  useSettingsShortcut(currentScreen?.screenId === "board" ? null : () =>
+    openScreen({ screenId: "board", params: { language, view: "settings" } }));
   return <SidebarRow icon="LayoutDashboard" label={t(boardTitle, englishBoardTitle)} active={currentScreen?.screenId === "board"}
     trailing={<DecisionBadge key={host.id} host={host.id} theme={theme} />}
     onPress={() => openScreen({ screenId: "board", params: { language } })} />;
