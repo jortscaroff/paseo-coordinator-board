@@ -1,16 +1,19 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { discoverBoardSessions } from "../server/board-sessions";
+import { boardActions, boardActionTool } from "../server/board-guide";
 import { ClarificationSender } from "../server/clarifications";
+import { bootstrapFileName, maxAssignmentPolicyBytes } from "../server/coordinator-bootstrap";
 import { ConversationReader } from "../server/conversation";
 import { DecisionSender, decorateDecision } from "../server/decisions";
 import { creationUuid } from "../server/dispatch";
 import { NoteStore } from "../server/notes";
 import { createOperations } from "../server/operations";
-import { maxDispatchTombstones, PreferenceStore } from "../server/preferences";
+import { recoverPlacement, type NotifyPlacementRecovery } from "../server/placement-recovery";
+import { maxDispatchTombstones, PreferenceStore, setCoordinator } from "../server/preferences";
 import { isCurrentMembership } from "../server/session-links";
 import { dispatchHosts, saveDispatchHost } from "../shared/dispatch-hosts";
 import { requestWork } from "../shared/operations";
@@ -171,11 +174,161 @@ function scenario() {
     return JSON.parse(result.text!);
   }
   const plan = (options = {}) => tool("plan_board_assignment", { projectId, ...options });
+  const actionTool = boardActionTool(boardActions(operations.tools));
+  async function action(name: string, input: unknown, paseo = sdk, caller = coordinator) {
+    const result = await actionTool.execute({ action: name, input }, { paseo, agent: { id: caller } } as Parameters<typeof actionTool.execute>[1]);
+    if (result.isError) throw Error(result.text);
+    return JSON.parse(result.text!);
+  }
   const assign = (job: DispatchInput) => tool("assign_board_worker", { job });
   const job: DispatchInput = { projectId, workspaceId: win.workspace.id, expectedHostId: remote.serverId, expectedRoute,
     expectedModeId: modeId, title: "Check checkout", prompt: "Review the checkout.", grade: "C", requestKey: "example-worker-key", platform: "any" };
-  return { dir, sdk, store, mac, win, registration, registry, call, tool, plan, assign, job };
+  return { dir, sdk, store, mac, win, registration, registry, call, tool, action, plan, assign, job, finishTurn: operations.finishTurn };
 }
+
+test("the plan reads the whole policy and invalidates dispatch after a tail-only edit", async () => {
+  const s = scenario();
+  const path = join(s.store.directory, bootstrapFileName);
+  const prefix = "Long host instructions.\n".repeat(220);
+  writeFileSync(path, prefix + "Old final rule.");
+  expect((await s.plan()).hostInstructions).toEqual({ text: prefix + "Old final rule.", truncated: false });
+  writeFileSync(path, prefix + "New final rule.");
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  expect(s.win.creates.size).toBe(0);
+  expect((await s.plan()).hostInstructions.text).toEndWith("New final rule.");
+  await expect(s.assign(s.job)).resolves.toMatchObject({ grade: "C" });
+});
+
+test("an oversized or invalid policy cannot be partially applied or bypassed by dispatch", async () => {
+  const s = scenario();
+  const path = join(s.store.directory, bootstrapFileName);
+  for (const [content, error] of [[Buffer.alloc(maxAssignmentPolicyBytes + 1, 120), /64 KiB/], [Buffer.from([0xff]), /UTF-8/]] as const) {
+    writeFileSync(path, content);
+    await expect(s.plan()).rejects.toThrow(error);
+    await expect(s.assign(s.job)).rejects.toThrow(error);
+    expect(s.win.creates.size).toBe(0);
+  }
+  writeFileSync(path, "Valid rules.");
+  await s.plan();
+  rmSync(path);
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  expect((await s.plan()).hostInstructions).toBeUndefined();
+  await expect(s.assign(s.job)).resolves.toMatchObject({ grade: "C" });
+});
+
+test("a previous turn finishing during an outstanding plan cannot arm dispatch in the next turn", async () => {
+  const s = scenario();
+  writeFileSync(join(s.store.directory, bootstrapFileName), "Verify this turn.");
+  const listing = s.win.sdk.providers.listModels;
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  s.win.sdk.providers.listModels = async (...args) => {
+    reached.resolve();
+    await resume.promise;
+    return listing(...args);
+  };
+  const preview = s.plan();
+  await reached.promise;
+  s.finishTurn(coordinator);
+  resume.resolve();
+  await expect(preview).rejects.toThrow(/Call plan_board_assignment/);
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  await s.plan();
+  await expect(s.assign(s.job)).resolves.toMatchObject({ grade: "C" });
+});
+
+test("only a retained current assignment plan can produce a delta and arm this turn's dispatch", async () => {
+  const s = scenario();
+  const path = join(s.store.directory, bootstrapFileName);
+  writeFileSync(path, "Read all host rules.");
+  const trace = { session: "native-one", epoch: "history-one", compact: false, gap: false, seq: 10 };
+  const sdk = { ...s.sdk, agents: { ...s.sdk.agents, ref: (id: string) => {
+    const handle = s.sdk.agents.ref(id);
+    if (id !== coordinator) return handle;
+    return { ...handle, timeline: { refetch: async () => ({
+      agent: { id, persistence: { sessionId: trace.session } }, epoch: trace.epoch, reset: false,
+      staleCursor: false, gap: trace.gap, hasOlder: false, hasNewer: false,
+      startCursor: { epoch: trace.epoch, seq: 1 }, endCursor: { epoch: trace.epoch, seq: trace.seq },
+      entries: trace.compact ? [
+        { item: { type: "compaction", status: "loading" }, seqStart: trace.seq - 1, seqEnd: trace.seq - 1 },
+        { item: { type: "compaction", status: "completed" }, seqStart: trace.seq, seqEnd: trace.seq },
+      ] : [],
+    }) } };
+  } } } as unknown as typeof s.sdk;
+  const preview = (baseRevision?: string, more = {}) => s.action("plan_board_assignment", {
+    projectId, incremental: baseRevision ? { baseRevision } : {}, ...more,
+  }, sdk);
+  const first = await preview();
+  expect(first.kind).toBe("full");
+  expect(first.plan).toEqual(await s.plan());
+  s.finishTurn(coordinator);
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  const delta = await preview(first.revision);
+  expect(delta).toMatchObject({ kind: "delta", baseRevision: first.revision, changes: {} });
+  await expect(s.assign(s.job)).resolves.toMatchObject({ grade: "C" });
+  trace.compact = true;
+  trace.seq++;
+  const compacted = await preview(delta.revision);
+  expect(compacted.kind).toBe("full");
+  expect(compacted.revision).not.toBe(delta.revision);
+  expect((await preview(compacted.revision)).kind).toBe("delta");
+  trace.compact = false;
+  trace.session = "native-two";
+  expect((await preview(compacted.revision)).kind).toBe("full");
+  const fresh = await preview();
+  expect((await preview(fresh.revision, { needsHooks: true })).kind).toBe("full");
+  trace.gap = true;
+  expect((await preview(fresh.revision)).kind).toBe("full");
+  trace.gap = false;
+  const beforeEdit = await preview();
+  writeFileSync(path, "Changed host rules.");
+  expect((await preview(beforeEdit.revision)).plan.hostInstructions.text).toBe("Changed host rules.");
+  const beforeRouteEdit = await preview();
+  s.store.change(scope => scope.routingRevision++);
+  expect((await preview(beforeRouteEdit.revision)).kind).toBe("full");
+  const beforeHostEdit = await preview();
+  s.store.change(scope => scope.assignmentRevision++);
+  expect((await preview(beforeHostEdit.revision)).kind).toBe("full");
+  await expect(s.action("plan_board_assignment", { projectId, incremental: { baseRevision: beforeEdit.revision } }, sdk, "another-owner")).rejects.toThrow();
+  const beforeReplacement = await preview();
+  s.store.change(scope => setCoordinator(scope, "replacement-owner"));
+  s.store.change(scope => setCoordinator(scope, coordinator));
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  expect((await preview(beforeReplacement.revision)).kind).toBe("full");
+});
+
+test("a configured host policy is read before dispatch and refreshed on edits and new turns", async () => {
+  const s = scenario();
+  const policyFile = join(s.store.directory, bootstrapFileName);
+  writeFileSync(policyFile, "Revision one");
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  expect(s.win.creates.size).toBe(0);
+
+  const plan = await s.plan();
+  expect(plan.gradingInstructions).toContain("hardest unresolved decision");
+  expect(plan.hostInstructions).toEqual({ text: "Revision one", truncated: false });
+
+  writeFileSync(policyFile, "Revision two");
+  await expect(s.assign(s.job)).rejects.toThrow(/Call plan_board_assignment/);
+  expect(s.win.creates.size).toBe(0);
+  const gradeDRoute = { ...expectedRoute, effort: null };
+  s.store.change(scope => { scope.routing.D = [gradeDRoute]; });
+  const updatedPlan = await s.plan();
+  expect(updatedPlan.hostInstructions.text).toBe("Revision two");
+  expect(updatedPlan.routes.find(route => route.grade === "D").route).toEqual(gradeDRoute);
+  await expect(s.assign({ ...s.job, grade: "D" })).rejects.toThrow(/current route differs/);
+  expect(s.win.creates.size).toBe(0);
+
+  const receipt = await s.assign(s.job);
+  expect(receipt).toMatchObject({ grade: "C", route: expectedRoute });
+  expect(s.win.creates.size).toBe(1);
+
+  s.finishTurn(coordinator);
+  await expect(s.assign(s.job)).rejects.toThrow(/same request key/);
+  await s.plan();
+  expect(await s.assign(s.job)).toEqual(receipt);
+  expect(s.win.creates.size).toBe(1);
+});
 
 test("tools match projects across path and Git URL formats and expose the reason for the selected host", async () => {
   const s = scenario();
@@ -226,6 +379,107 @@ test("settings can pin a project pair, cap a host, and explain unavailable place
   expect(s.mac.creates.size + s.win.creates.size).toBe(0);
 });
 
+test("only a concrete pinned assignment rejected at capacity records recovery metadata", async () => {
+  const s = scenario();
+  const settings = { enabled: true, platform: "linux", limit: 1, pairs: { [projectId]: winProjectId } };
+  await s.call(saveDispatchHost, { settings, serverId: remote.serverId, expectedRevision: 0 });
+  s.win.add("capacity-blocker", "running");
+  const scopePath = join(s.dir, "scope.json");
+  const savedDenials = () => Object.values(JSON.parse(readFileSync(scopePath, "utf8")).placementRecoveries ?? {});
+
+  await expect(s.plan({ host: "Windows", platform: "linux" })).rejects.toThrow(/상한/);
+  expect(savedDenials()).toEqual([]);
+
+  const job = { ...s.job, host: "Windows", platform: "linux" as const };
+  await expect(s.assign(job)).rejects.toThrow(/상한/);
+  expect(savedDenials()).toEqual([expect.objectContaining({
+    requestKey: job.requestKey, coordinatorId: coordinator, projectId, serverId: remote.serverId,
+    sourceProjectId: winProjectId, workspaceId: job.workspaceId,
+  })]);
+  expect(readFileSync(scopePath, "utf8")).not.toContain(job.prompt);
+  expect(s.win.creates.size).toBe(0);
+});
+
+async function deniedPlacement() {
+  const s = scenario();
+  const settings = { enabled: true, platform: "linux", limit: 1, pairs: { [projectId]: winProjectId } };
+  await s.call(saveDispatchHost, { settings, serverId: remote.serverId, expectedRevision: 0 });
+  const blocker = s.win.add("capacity-blocker", "running");
+  const job = { ...s.job, platform: "linux" as const };
+  await expect(s.assign(job)).rejects.toThrow(/상한/);
+  return { ...s, blocker, job };
+}
+
+test("an explicit tick wakes once for freed capacity and preserves the original request key", async () => {
+  const s = await deniedPlacement();
+  const notices: Parameters<NotifyPlacementRecovery>[0][] = [];
+  const notify: NotifyPlacementRecovery = async event => { notices.push(event); return "sent"; };
+  const tick = (serverId = remote.serverId) => recoverPlacement(s.sdk,
+    new PreferenceStore(join(s.dir, "scope.json")), { projectId, serverId }, notify);
+
+  expect(await tick()).toEqual({ checked: 1, notified: 0 });
+  s.blocker.status = "idle";
+  expect(await tick("unrelated-server")).toEqual({ checked: 0, notified: 0 });
+  const outcomes = await Promise.all([tick(), tick()]);
+  expect(outcomes.map(result => result.notified).sort()).toEqual([0, 1]);
+  expect((await tick()).notified).toBe(0);
+  expect(notices).toHaveLength(1);
+  expect(notices[0].coordinatorId).toBe(coordinator);
+  expect(JSON.parse(notices[0].body.split("\n")[1])).toMatchObject({
+    authority: "information-only", requestKey: s.job.requestKey, serverId: remote.serverId,
+  });
+  expect(s.win.creates.size).toBe(0);
+});
+
+test("a denial cannot wake once the assignment has been delivered or its worker already exists", async () => {
+  const accepted = await deniedPlacement();
+  accepted.blocker.status = "idle";
+  const receipt = await accepted.assign(accepted.job);
+  expect(accepted.store.read().dispatchReceipts[receipt.sessionId].delivered).toBe(true);
+
+  const previous = await deniedPlacement();
+  previous.blocker.status = "idle";
+  previous.win.add(creationUuid(previous.job.requestKey, "agent"), "closed");
+  const notify: NotifyPlacementRecovery = async () => "sent";
+  const input = { projectId, serverId: remote.serverId };
+  expect(await recoverPlacement(accepted.sdk, accepted.store, input, notify)).toEqual({ checked: 0, notified: 0 });
+  expect(await recoverPlacement(previous.sdk, previous.store, input, notify)).toEqual({ checked: 1, notified: 0 });
+});
+
+test("a slot taken during recovery and a replaced coordinator each block the wake", async () => {
+  const s = await deniedPlacement();
+  s.blocker.status = "idle";
+  let loadReads = 0;
+  const originalList = s.win.sdk.agents.list;
+  s.win.sdk.agents.list = async options => {
+    if (options?.filter?.statuses && ++loadReads === 2) s.blocker.status = "running";
+    return originalList(options);
+  };
+  const notify: NotifyPlacementRecovery = async () => "sent";
+  const tick = () => recoverPlacement(s.sdk, s.store, { projectId, serverId: remote.serverId }, notify);
+  expect(await tick()).toEqual({ checked: 1, notified: 0 });
+
+  s.blocker.status = "idle";
+  s.store.change(scope => setCoordinator(scope, "replacement-coordinator"));
+  expect(await tick()).toEqual({ checked: 0, notified: 0 });
+});
+
+test("an unavailable sender can try again with the same wake ID, while unconfirmed delivery cannot", async () => {
+  const s = await deniedPlacement();
+  s.blocker.status = "idle";
+  const attempted: string[] = [];
+  const notify: NotifyPlacementRecovery = async event => {
+    attempted.push(event.messageId);
+    return attempted.length === 1 ? "unavailable" : "unconfirmed";
+  };
+  const tick = () => recoverPlacement(s.sdk, s.store, { projectId, serverId: remote.serverId }, notify);
+  await tick();
+  await tick();
+  expect(await tick()).toEqual({ checked: 0, notified: 0 });
+  expect(attempted).toHaveLength(2);
+  expect(attempted[0]).toBe(attempted[1]);
+});
+
 test("remote assignments keep their location on replay and won't repeat an accepted attributed prompt", async () => {
   const s = scenario();
   s.win.state.loseNextSendAck = true;
@@ -262,24 +516,25 @@ test("the coordinator can pin a different catalog route on the remote host and r
     { id: "alternate-model", label: "Alternate model", isDefault: false, thinkingOptions: [{ id: "low" }] },
   ] });
   const alternate = { ...expectedRoute, model: "alternate-model", effort: "low" };
-  const job: DispatchInput = { ...s.job, expectedRoute: alternate, routeSource: "coordinator" };
+  const job: DispatchInput = { ...s.job, expectedRoute: alternate, routeSource: "coordinator", taskKind: "review" };
+  const assign = (job: DispatchInput) => s.action("assign_board_worker", { job });
   expect((await s.plan()).routes.find((entry: { grade: string }) => entry.grade === job.grade).route).toEqual(expectedRoute);
-  await expect(s.assign({ ...job, routeSource: undefined })).rejects.toThrow(/미리보기/);
+  await expect(assign({ ...job, routeSource: undefined })).rejects.toThrow(/미리보기/);
   expect(s.win.creates.size).toBe(0);
 
   s.win.state.loseNextSendAck = true;
-  await expect(s.assign(job)).rejects.toThrow(/Could not confirm delivery/);
+  await expect(assign(job)).rejects.toThrow(/Could not confirm delivery/);
   const [sessionId] = s.win.creates.keys();
   expect(s.win.creates.get(sessionId)).toMatchObject({
     config: { provider: "codex/alternate-model", thinkingOptionId: "low", modeId },
-    metadata: { "coordinator-board/dispatch-route-source": "coordinator" },
+    metadata: { "coordinator-board/dispatch-route-source": "coordinator", "coordinator-board/task-kind": "review" },
   });
-  expect(s.store.read().dispatchReceipts[sessionId].routeSource).toBe("coordinator");
-  await expect(s.assign({ ...job, routeSource: undefined })).rejects.toThrow(/different task/);
+  expect(s.store.read().dispatchReceipts[sessionId]).toMatchObject({ routeSource: "coordinator", taskKind: "review" });
+  await expect(assign({ ...job, routeSource: undefined })).rejects.toThrow(/different task/);
   s.win.sdk.providers.listModels = async () => ({ models: [] });
-  const result = await s.assign(job);
-  expect(result).toMatchObject({ sessionId, route: alternate, location: { serverId: remote.serverId } });
-  expect(await s.assign(job)).toEqual(result);
+  const result = await assign(job);
+  expect(result).toMatchObject({ sessionId, route: alternate, taskKind: "review", location: { serverId: remote.serverId } });
+  expect(await assign(job)).toEqual(result);
   expect(s.win.creates.size).toBe(1);
   expect(s.mac.creates.size).toBe(0);
   expect(s.win.sendAttempts).toEqual([{
@@ -701,5 +956,18 @@ test("a local assignment without placement fields rechecks routing after the ses
   const { expectedHostId, platform, ...job } = s.job;
   await expect(s.assign({ ...job, workspaceId: s.mac.workspace.id })).rejects.toThrow(/Preview the assignment again/);
   expect(s.store.read().assignmentNotice?.failure).toBe("placement-changed");
+  expect(s.mac.creates.size + s.win.creates.size).toBe(0);
+});
+
+test("enforced routing blocks a coordinator override on a paired destination before creating a worker", async () => {
+  const s = scenario();
+  s.store.change(scope => { scope.enforceWorkerRoutes = true; });
+  s.win.sdk.providers.listModels = async () => ({ models: [
+    { id: expectedRoute.model, label: "Codex", isDefault: true, thinkingOptions: [{ id: "high" }] },
+    { id: "alternate-model", label: "Alternate model", isDefault: false, thinkingOptions: [{ id: "low" }] },
+  ] });
+  await s.plan();
+  const alternate = { ...expectedRoute, model: "alternate-model", effort: "low" };
+  await expect(s.assign({ ...s.job, expectedRoute: alternate, routeSource: "coordinator" })).rejects.toThrow(/differs from the preview/);
   expect(s.mac.creates.size + s.win.creates.size).toBe(0);
 });

@@ -1,11 +1,10 @@
-import { recommendedRoutes, resolveRoute, sameRoute, type Grade, type RouteChoice } from "../shared/dispatch";
+import { recommendedRoutes, resolveRoute, sameModel, sameRoute, type Grade, type RouteChoice } from "../shared/dispatch";
 import type { Operations } from "../shared/operations";
 import type { Translate } from "./language";
 import { koreanText, savedCandidateIssue } from "./route-options";
 
 export const maxCandidates = 12;
 export const undoWindowMs = 8000;
-const sameModel = (a: RouteChoice, b: RouteChoice) => a.provider === b.provider && a.model === b.model;
 
 type Directory = Pick<Operations, "providers" | "catalog" | "routing" | "usage" | "usageRouting">;
 
@@ -15,7 +14,7 @@ export function boardCandidates(data: Pick<Directory, "catalog" | "usage" | "usa
   const list = recommendedRoutes(grade, data.catalog);
   const active = resolveRoute(grade, {}, data.catalog, false, data.usageRouting ? data.usage : undefined);
   const index = active ? list.findIndex(route => sameRoute(route, active)) : -1;
-  return index > 0 ? moveFirst(list, index) : list;
+  return (index > 0 ? moveFirst(list, index) : list).slice(0, maxCandidates);
 }
 
 // The list an edit starts from. An unsaved grade starts from the board's own candidates, so the
@@ -26,8 +25,9 @@ export function editableCandidates(data: Pick<Directory, "catalog" | "routing" |
 
 // A model appears once. Adding one that is already listed moves it and takes the new effort.
 export function addCandidate(list: readonly RouteChoice[], route: RouteChoice, place: "first" | "last"): RouteChoice[] {
+  if (!canAdd(list, route)) return [...list];
   const rest = list.filter(candidate => !sameModel(candidate, route));
-  return (place === "first" ? [route, ...rest] : [...rest, route]).slice(0, maxCandidates);
+  return place === "first" ? [route, ...rest] : [...rest, route];
 }
 export function canAdd(list: readonly RouteChoice[], route: RouteChoice) {
   return list.length < maxCandidates || list.some(candidate => sameModel(candidate, route));
@@ -52,12 +52,13 @@ export function moveFirst(list: readonly RouteChoice[], index: number): RouteCho
 export function setEffort(list: readonly RouteChoice[], index: number, effort: string | null): RouteChoice[] {
   return list.map((candidate, position) => position === index ? { ...candidate, effort } : candidate);
 }
-export const sameList = (a: readonly RouteChoice[], b: readonly RouteChoice[]) => JSON.stringify(a) === JSON.stringify(b);
+export const sameList = (a: readonly RouteChoice[], b: readonly RouteChoice[]) => a.length === b.length && a.every((route, i) => sameRoute(route, b[i]));
 
 // What each grade's row is showing about its last change. Kept per grade, so opening another
 // grade never drops a change that failed to save.
 export type RowEdit = {
   saving?: boolean;
+  expected?: RouteChoice[];
   failed?: { candidates: RouteChoice[]; message: string };
   // The list saved before the last change. An empty list means the board's own recommendation.
   undo?: { previous: RouteChoice[]; until: number };

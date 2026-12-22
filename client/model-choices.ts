@@ -8,7 +8,7 @@ export type ModelDirectory = Pick<Operations, "providers" | "catalog" | "routing
 export type ChoiceRow = {
   provider: string; model: string; label: string;
   // What the board would choose on its own, and what this grade uses now.
-  recommended: boolean; current: boolean;
+  recommended: boolean; current: boolean; priority: number;
   disabled: string | null;
 };
 export type ChoiceGroup = { provider: string; label: string; headroom: number | null; rows: ChoiceRow[] };
@@ -27,24 +27,24 @@ export function providerHeadroom(reports: readonly AccountUsage[] | undefined, p
 }
 
 // The models a grade may use, grouped by provider. Models the grade cannot use stay visible with the reason.
-export function modelChoices(data: ModelDirectory, grade: Grade, query: string, t: Translate = koreanText, taken: readonly RouteChoice[] = [], now = Date.now()) {
+export function modelChoices(data: ModelDirectory, grade: Grade, query: string, t: Translate = koreanText, candidates: readonly RouteChoice[] = [], now = Date.now()) {
   const usage = data.usageRouting ? data.usage : undefined;
   const recommended = resolveRoute(grade, {}, data.catalog, false, usage);
   const current = resolveRoute(grade, data.routing, data.catalog, false, usage);
   const providers = new Map(data.providers.map(provider => [provider.id, provider.label]));
-  const search = query.trim().toLowerCase();
+  const search = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const groups = new Map<string, ChoiceGroup>();
   let count = 0;
   for (const model of data.catalog) {
     const title = providers.get(model.provider) ?? model.provider;
-    if (search && ![model.provider, title, model.model, model.label].join(" ").toLowerCase().includes(search)) continue;
-    // Judged alone, a provider lacks only a coordinator mode. Among others it may yield the grade to them.
-    const disabled = taken.some(route => sameModel(route, model)) ? t("이미 후보에 있음", "Already a candidate")
-      : eligibleProvider(grade, model.provider, false, data.catalog) ? null
-        : grade === "M" && !eligibleProvider("M", model.provider, false, [model]) ? t("코디네이터 권한 모드를 확인할 수 없는 실행기", "No verified coordinator mode for this provider")
+    const searchable = [model.provider, title, model.model, model.label].join(" ").toLowerCase();
+    if (!search.every(term => searchable.includes(term))) continue;
+    const priority = candidates.findIndex(route => sameModel(route, model)) + 1;
+    const disabled = eligibleProvider(grade, model.provider, false, data.catalog) ? null
+        : grade === "M" ? t("코디네이터 권한 모드를 확인할 수 없는 실행기", "No verified coordinator mode for this provider")
           : t("연결된 다른 실행기가 이 등급을 맡는 동안에는 쓰지 않는 실행기", "Not used for this grade while another connected provider covers it");
     const group = groups.get(model.provider) ?? { provider: model.provider, label: title, headroom: providerHeadroom(data.usage, model.provider, now), rows: [] };
-    group.rows.push({ provider: model.provider, model: model.model, label: model.model,
+    group.rows.push({ provider: model.provider, model: model.model, label: model.model, priority,
       recommended: !disabled && sameModel(recommended, model), current: !disabled && sameModel(current, model), disabled });
     groups.set(model.provider, group);
     count++;
@@ -61,7 +61,7 @@ export function modelChoices(data: ModelDirectory, grade: Grade, query: string, 
         : provider.status === "error" ? t("모델 조회 실패", "Model lookup failed") : t("선택할 모델 없음", "No models available"),
   }));
   const hint = count ? null
-    : search ? t("검색 결과가 없습니다. 모델 ID로 검색하거나 검색어를 지워 주세요.", "No matches. Search by model ID or clear your search.")
+    : search.length ? t("검색 결과가 없습니다. 모델 ID로 검색하거나 검색어를 지워 주세요.", "No matches. Search by model ID or clear your search.")
       : t("고를 수 있는 모델이 없습니다. 설정에서 실행기와 모델을 새로 고쳐 주세요.", "No models to choose from. Refresh providers and models in Settings.");
   // A host with one provider needs no group title: every row belongs to it.
   return { groups: ordered, titled: listed.size > 1, count, unavailable, hint };

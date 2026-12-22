@@ -9,9 +9,9 @@ import { photoDigest } from "../server/reply-photos";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, askDigest, operationState, requestWork, setupCoordinator, setProviderInclusion, setWorkerMode, updateRouting } from "../shared/operations";
+import { MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES_BYTES, askDigest, changeProjectConfiguration, operationState, requestWork, setupCoordinator, setProviderInclusion, setWorkerMode, updateRouting } from "../shared/operations";
 import { coordinatorPinSettings, pinCurrentCoordinator, setCoordinatorAutoPin } from "../shared/operations";
-import type { DispatchInput } from "../shared/dispatch";
+import type { DispatchInput, RouteChoice } from "../shared/dispatch";
 import { setUsageRouting } from "../shared/usage-routing";
 import { createOperations } from "../server/operations";
 import { PreferenceStore } from "../server/preferences";
@@ -20,6 +20,7 @@ const paths: string[] = [];
 afterEach(() => { for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 const route = { provider: "codex", model: "gpt-6.2-sol", effort: "high" };
+const coordinatorRoute = { ...route, effort: "medium" };
 const alternate = { provider: "cursor", model: "gemini-4-neon-high", effort: null };
 const projectId = "managed-project";
 const workspaceId = "managed-workspace";
@@ -28,7 +29,7 @@ const job: DispatchInput = {
   projectId, workspaceId, title: "Test", prompt: "Synthetic task", grade: "C",
   expectedRoute: route, requestKey: "synthetic-job-01",
 };
-type CreateInput = { agentId: string; idempotencyKey: string; clientMessageId: string; parent: string; config: { provider: string; modeId?: string; options?: { auto_accept?: boolean } }; prompt: string; metadata: Record<string, unknown> };
+type CreateInput = { agentId: string; idempotencyKey: string; clientMessageId: string; parent: string; config: { provider: string; modeId?: string; options?: { auto_accept?: boolean; service_tier?: string } }; prompt: string; metadata: Record<string, unknown> };
 type Rpc = { name: string; input: { parse(value: unknown): unknown }; output: { parse(value: unknown): unknown } };
 type Callback = (input: unknown, ctx: { paseo: unknown }) => Promise<unknown>;
 const page = <T,>(entries: T[]) => ({ entries, pageInfo: { hasMore: false, nextCursor: null } });
@@ -52,6 +53,7 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
   const events: string[] = [];
   const activity = { quotas: {} as Record<string,number>, modes: [{id:"auto",label:"Default Permissions"}, {id:"auto-review",label:"Auto-review"}], beforeModelList: () => {}, providers: ["codex", "cursor"], hiddenProjects: new Set<string>() };
   const runtime = { supportsToolInvocations:true, supportsMcpServers:true };
+  const speed = { ultrafast: true, error: false, extraModel: "" };
   const paseo = {
     projects: { list: async () => ({projects: workspaces.filter(w => !activity.hiddenProjects.has(w.projectId)).map(w => ({projectId: w.projectId, projectDisplayName: w.projectDisplayName, projectRootPath: w.workspaceDirectory}))}) },
     workspaces: {
@@ -81,7 +83,9 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
         if (id === coordinator) return {agent: {id, workspaceId, status:"idle", activeTurn:null, pendingPermissions:[]}};
         const existing = sessions.get(id);
         return existing ? {agent: {id, workspaceId: sessionWorkspaces.get(id) ?? workspaceId, provider:existing.config.provider.split("/", 1)[0], options:existing.config.options,
-          capabilities:runtime, currentModeId: existing.config.modeId, status:"idle", pendingPermissions:[], metadata: existing.metadata}} : null;
+          capabilities:runtime, currentModeId: existing.config.modeId, status:"idle", pendingPermissions:[], metadata: existing.metadata,
+          persistence: existing.config.provider.startsWith("alternate-codex/") ? {provider:"alternate-codex", metadata:{provider:"codex"}} : null,
+        }} : null;
       }, send: async (text: string, options: {messageId: string}) => { sent.push({agentId:id, text, messageId:options.messageId}); },
       timeline: { refetch: async () => page(history.visible ? sent.filter(m => m.agentId === id)
         .map(m => ({item: {type: "user_message", messageId: m.messageId, text: m.text}})) : []) } }),
@@ -92,6 +96,13 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
       }))}),
       listAvailable: async () => { events.push("providers.list"); return {providers: activity.providers.map(provider => ({provider,available:provider !== "offline"}))}; },
       listModes: async () => ({modes:activity.modes}),
+      listControls: async ({provider}: {provider: string}) => ({
+        ...(speed.error && {error: "synthetic lookup error"}),
+        controls: provider.startsWith("codex/") ? [{
+          type: "select", key: "service_tier", label: "Speed",
+          choices: [{value:"default",label:"Normal"},{value:"flex",label:"Flex"},{value:"priority",label:"Fast"}, ...(speed.ultrafast ? [{value:"ultrafast",label:"Ultrafast"}] : [])],
+        }] : [],
+      }),
       snapshot: async () => ({entries: [{provider: "custom-agent", label: "My Code Studio"}]}),
       listModels: async (provider: string) => {
         activity.beforeModelList();
@@ -99,7 +110,10 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
         if (provider === "empty") return {models:[]};
         if (provider === "custom-agent") return {models:[{id:"custom/v1", label:"My model"}]};
         const model = provider === "codex" ? route : alternate;
-        return { models: [{id: model.model, label: "Fixture", thinkingOptions: model.effort ? [{id: model.effort}] : [], isDefault: true}] };
+        return { models: [
+          {id: model.model, label: "Fixture", thinkingOptions: model.effort ? [{id: model.effort}, {id: coordinatorRoute.effort}] : [], isDefault: true},
+          ...(provider === "codex" && speed.extraModel ? [{id:speed.extraModel,label:"Other model"}] : []),
+        ] };
       },
     },
   };
@@ -110,12 +124,12 @@ function scenario(facts?: Parameters<typeof createOperations>[2]) {
     const result = await handlers.get(definition.name)!(definition.input.parse(input), { paseo:sdk });
     return definition.output.parse(result) as any;
   }
-  async function tool(name: string, input: unknown, caller = coordinator) {
+  async function tool(name: string, input: unknown, caller = coordinator, sdk: unknown = paseo) {
     const t = ops.tools.find(t => t.name === name)!;
-    const output = await t.execute(t.input.parse(input) as never, { paseo, agent: { id: caller } } as unknown as PluginHandlerContext & {agent: {id: string}});
+    const output = await t.execute(t.input.parse(input) as never, { paseo: sdk, agent: { id: caller } } as unknown as PluginHandlerContext & {agent: {id: string}});
     return JSON.parse(output.text);
   }
-  return { handlers, events, sessions, sent, history, activity, runtime, store, call, tool, dir, paseo };
+  return { handlers, events, sessions, sent, history, activity, runtime, speed, store, call, tool, dir, paseo };
 }
 
 test("initial setup requests only the diagnostics needed for its coordinator preview", async () => {
@@ -200,6 +214,46 @@ test("a custom provider alias receives the mode explicitly selected for that hos
   expect(s.sessions.get(worker.sessionId)?.config.modeId).toBe("auto");
 });
 
+test("named project configurations can assign the same Codex model through different accounts", async () => {
+  const s = scenario();
+  const second = "alternate-codex";
+  const gateway = "custom-gateway";
+  const secondRoute = { ...route, provider: second };
+  const gatewayRoute = { ...alternate, provider: gateway };
+  s.activity.providers = ["codex", second, gateway];
+  const sdk = {
+    ...s.paseo,
+    config: { get: async () => ({ config: { providers: {
+      [second]: { extends: "codex" },
+      [gateway]: { extends: "codex", models: [{ id: gatewayRoute.model, label: "Gateway" }] },
+    } } }) },
+    providers: {
+      ...s.paseo.providers,
+      listModels: (provider: string) => s.paseo.providers.listModels(provider === second ? "codex" : provider),
+    },
+  };
+  const edit = (candidates: RouteChoice[], expectedRevision: number) =>
+    s.call(updateRouting, { projectId, grade: "A", candidates, expectedRevision }, sdk);
+  await edit([route], 0);
+  await s.call(changeProjectConfiguration, { action: "create", projectId, name: "Second account", expectedRevision: 1 }, sdk);
+  await expect(edit([gatewayRoute], 2)).rejects.toThrow(/등급/);
+  await edit([secondRoute, route], 2);
+
+  const assign = async (provider: string) => {
+    const plan = await s.tool("plan_board_assignment", { projectId, needsHooks: true }, coordinator, sdk);
+    const preview = plan.routes.find(entry => entry.grade === "A");
+    expect(preview).toMatchObject({ route: { ...route, provider }, expectedModeId: "auto-review" });
+    const worker = await s.tool("assign_board_worker", { job: { ...job, grade: "A", needsHooks: true,
+      expectedRoute: preview.route, expectedModeId: preview.expectedModeId, requestKey: "synthetic-job-" + provider } }, coordinator, sdk);
+    expect(s.sessions.get(worker.sessionId)?.config).toMatchObject({ provider: provider + "/" + route.model, modeId: "auto-review" });
+    return worker.sessionId;
+  };
+  const secondWorker = await assign(second);
+  await s.call(changeProjectConfiguration, { action: "select", projectId, id: null, expectedRevision: 3 }, sdk);
+  expect(await assign("codex")).not.toBe(secondWorker);
+  expect(s.sessions.get(secondWorker)?.config.provider).toBe(second + "/" + route.model);
+});
+
 test("Claude workers request advertised Auto and never silently fall back to Always Ask or Bypass", async () => {
   const s = scenario();
   const expectedRoute = {provider:"claude",model:alternate.model,effort:null};
@@ -237,6 +291,44 @@ test("the board forwards the person's words only to the current coordinator; it 
   expect(s.sessions.size).toBe(0);
   await expect(s.call(requestWork, {...input, coordinator:"different-session"})).rejects.toThrow(/코디네이터/);
   expect(s.sent).toHaveLength(2);
+});
+
+test("work requests steer running coordinator profiles by their recorded implementation", async () => {
+  const s = scenario();
+  const text = "Check the build.";
+  const input = { coordinator, text, requestKey: "profile-work-request" };
+  const digest = { coordinator, requestKey: "profile-digest-request" };
+  const sent: { text: string; activeTurnBehavior: string; messageId: string }[] = [];
+  const active = {
+    id: coordinator, status: "running", activeTurn: { id: "turn" }, pendingPermissions: Array<{ id: string }>(),
+  };
+  function withCoordinator(agent: typeof active & {
+    provider: string;
+    persistence?: { provider: string; metadata: { provider: string } };
+    attentionReason?: string;
+  }) {
+    return {
+      ...s.paseo,
+      agents: { ref: () => ({
+        refresh: async () => ({ agent }),
+        send: async (text: string, options: { activeTurnBehavior: string; messageId: string }) => {
+          sent.push({ text, ...options });
+        },
+      }) },
+    };
+  }
+  for (const [provider, implementation] of [["work-profile", "codex"], ["second-account", "claude"]]) {
+    const agent = { ...active, provider, persistence: { provider, metadata: { provider: implementation } } };
+    await expect(s.call(requestWork, input, withCoordinator(agent))).resolves.toEqual({ ok: true });
+    await expect(s.call(askDigest, digest, withCoordinator(agent))).rejects.toThrow();
+    await expect(s.call(requestWork, input, withCoordinator({ ...agent, attentionReason: "permission" }))).rejects.toThrow();
+    await expect(s.call(requestWork, input, withCoordinator({ ...agent, attentionReason: "error" }))).rejects.toThrow();
+    await expect(s.call(requestWork, input, withCoordinator({ ...agent, pendingPermissions: [{ id: "permission" }] }))).rejects.toThrow();
+  }
+  await expect(s.call(requestWork, input, withCoordinator({ ...active, provider: "codex-profile" }))).rejects.toThrow();
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toMatchObject({ text, activeTurnBehavior: "steer" });
+  expect(sent[1]).toEqual(sent[0]);
 });
 
 // A real one-pixel image in each accepted wire format.
@@ -462,6 +554,105 @@ test("project overrides persist per grade and reset to the latest board defaults
   expect(s.store.read().projectRouting).toEqual({});
 });
 
+test("a project configuration changes preview and new dispatch while preserving the default, other projects and prior receipts", async () => {
+  const s = scenario();
+  s.store.change(scope => {
+    scope.projects.push("other-project");
+    scope.projectRouting = { [projectId]: { C: [route] } };
+  });
+  const change = changeProjectConfiguration;
+  const settings = () => s.call(operationState, {});
+  const original = await settings();
+  await s.call(change, { projectId, action: "create", name: "Fast", expectedRevision: original.revision });
+  const created = await settings();
+  const id = created.projectConfigurations[projectId].activeId;
+  expect(created.projectRouting[projectId].C).toEqual([route]);
+  await s.call(updateRouting, {projectId, grade: "C", candidates: [alternate], expectedRevision: created.revision});
+  const configured = await settings();
+  expect(configured.projectRouting[projectId].C).toEqual([alternate]);
+  const plan = await s.tool("plan_board_assignment", {});
+  expect(plan.projects.find(p => p.id === projectId)?.routes).toContainEqual({grade:"C",route:alternate});
+  expect(plan.projects.find(p => p.id === "other-project")?.routes.find(r => r.grade === "C")?.route).toEqual(route);
+  await expect(s.tool("assign_board_worker", {job})).rejects.toThrow(/미리보기/);
+  const input = {job: {...job, expectedRoute: alternate}};
+  const receipt = await s.tool("assign_board_worker", input);
+  expect(receipt.route).toEqual(alternate);
+  await s.call(change, { projectId, action: "select", id: null, expectedRevision: configured.revision });
+  expect((await settings()).projectRouting[projectId].C).toEqual([route]);
+  await expect(s.call(updateRouting, {projectId, grade:"C", candidates:[], expectedRevision:configured.revision})).rejects.toThrow(/바뀌었습니다/);
+  expect(await s.tool("assign_board_worker", input)).toEqual(receipt);
+  const restored = await settings();
+  await s.call(change, { projectId, action: "select", id, expectedRevision: restored.revision });
+  expect((await settings()).projectRouting[projectId].C).toEqual([alternate]);
+  expect(s.store.read().projectRouting[projectId].C).toEqual([route]);
+});
+
+test("project configurations set the first worker prompt's speed and replay the original creation options", async () => {
+  const s = scenario();
+  const settings = () => s.call(operationState, {});
+  const change = (input: Record<string, unknown>, expectedRevision: number) =>
+    s.call(changeProjectConfiguration, { projectId, ...input, expectedRevision });
+  await change({action:"set-speed", speed:"fast"}, 0);
+  const initial = await settings();
+  expect(initial.projectConfigurations[projectId].workerSpeed).toBe("fast");
+  await change({action:"create", name:"Launch"}, initial.revision);
+  const copied = await settings();
+  expect(copied.projectConfigurations[projectId].workerSpeed).toBe("fast");
+  await change({action:"set-speed", speed:"ultrafast"}, copied.revision);
+  await expect(change({action:"set-speed", speed:"default"}, copied.revision)).rejects.toThrow(/Routing changed/);
+  const first = await s.tool("assign_board_worker", {job});
+  expect(s.sessions.get(first.sessionId)).toMatchObject({prompt:job.prompt, config:{options:{service_tier:"ultrafast"}}});
+  const saved = await settings();
+  await change({action:"select", id:null}, saved.revision);
+  expect(await s.tool("assign_board_worker", {job})).toEqual(first);
+  const next = await s.tool("assign_board_worker", {job:{...job, requestKey:"synthetic-job-02"}});
+  expect(s.sessions.get(next.sessionId)?.config.options?.service_tier).toBe("priority");
+});
+
+test("worker speed uses Normal for an unsupported tier and stops before launch if speed lookup fails", async () => {
+  const s = scenario();
+  s.speed.ultrafast = false;
+  await s.call(changeProjectConfiguration, {projectId, action:"set-speed", speed:"ultrafast", expectedRevision:0});
+  const first = await s.tool("assign_board_worker", {job});
+  expect(s.sessions.get(first.sessionId)?.config.options?.service_tier).toBe("default");
+  s.speed.error = true;
+  await expect(s.tool("assign_board_worker", {job:{...job, requestKey:"synthetic-job-02"}})).rejects.toThrow(/Could not verify/);
+  expect(s.sessions.size).toBe(1);
+});
+
+test("a model speed wins over its configuration speed, is copied, and can be cleared", async () => {
+  const s = scenario();
+  s.speed.extraModel = "other-codex-model";
+  const settings = () => s.call(operationState, {});
+  const change = async (input: Record<string, unknown>) => s.call(changeProjectConfiguration, {
+    ...input, projectId, expectedRevision: (await settings()).revision,
+  });
+  const model = {provider:route.provider,model:route.model};
+  const setModel = (speed: string | null) => change({action:"set-model-speed", model, speed});
+  const dispatch = async (key: string, expectedRoute = route) => {
+    const receipt = await s.tool("assign_board_worker", {job: {...job, expectedRoute, routeSource:"coordinator", requestKey:key}});
+    return s.sessions.get(receipt.sessionId)?.config.options?.service_tier;
+  };
+  await change({action:"set-speed", speed:"fast"});
+  await setModel("ultrafast");
+  expect((await settings()).projectConfigurations[projectId].modelSpeeds).toEqual([{...model,speed:"ultrafast"}]);
+  expect(await dispatch("model-speed-first")).toBe("ultrafast");
+  expect(await dispatch("model-speed-other",{...route,model:s.speed.extraModel,effort:null})).toBe("priority");
+  await change({action:"create", name:"Copy"});
+  expect((await settings()).projectConfigurations[projectId].modelSpeeds).toEqual([{...model,speed:"ultrafast"}]);
+  await setModel("provider-default");
+  expect(await dispatch("model-speed-provider")).toBeUndefined();
+  await setModel("flex");
+  expect(await dispatch("model-speed-flex")).toBe("flex");
+  await setModel(null);
+  expect(await dispatch("model-speed-cleared")).toBe("priority");
+  await change({action:"select", id:null});
+  expect(await dispatch("model-speed-original")).toBe("ultrafast");
+  s.speed.ultrafast = false;
+  expect(await dispatch("model-speed-target")).toBe("default");
+  await expect(setModel("ultrafast")).rejects.toThrow(/does not offer/);
+});
+
 test("planning and dispatch use the destination project's candidate order and retain retry receipts", async () => {
   const s = scenario();
   const other = "other-project";
@@ -585,7 +776,7 @@ test("excluding a provider preserves ordered overrides across reloads, and gates
   const plan = await s.tool("plan_board_assignment",{});
   expect(plan.routes.find(r=>r.grade==="C").route).toEqual(alternate);
   await expect(s.tool("assign_board_worker",{job})).rejects.toThrow(/미리보기/);
-  await expect(s.call(setupCoordinator,{replace:true,expectedCoordinator:coordinator,expectedRoute:route})).rejects.toThrow(/코디네이터 모델/);
+  await expect(s.call(setupCoordinator,{replace:true,expectedCoordinator:coordinator,expectedRoute:coordinatorRoute})).rejects.toThrow(/코디네이터 모델/);
   const current = await s.tool("assign_board_worker",{job:{...job,expectedRoute:alternate}});
   await s.call(setProviderInclusion,{provider:"cursor",included:false,expectedRevision:2});
   expect((await s.tool("plan_board_assignment",{})).routes.find(r=>r.grade==="C").route).toBeNull();
@@ -756,10 +947,10 @@ test("새 코디네이터는 지원되는 자동 심사 모드를 미리 보여 
   expect(state.coordinatorMode).toEqual({id:"auto-review",label:"Auto-review"});
   s.activity.modes = [{id:"auto",label:"Default Permissions"}, {id:"full-access",label:"Full Access"}];
   expect((await s.call(operationState, {})).coordinatorMode?.id).toBe("auto");
-  await expect(s.call(setupCoordinator, {replace:true,expectedCoordinator:coordinator,expectedRoute:route,expectedModeId:"auto-review"})).rejects.toThrow(/권한 모드/);
+  await expect(s.call(setupCoordinator, {replace:true,expectedCoordinator:coordinator,expectedRoute:coordinatorRoute,expectedModeId:"auto-review"})).rejects.toThrow(/권한 모드/);
   s.activity.modes = [{id:"full-access",label:"Full Access"}];
   expect((await s.call(operationState, {})).coordinatorMode).toBeNull();
-  await expect(s.call(setupCoordinator, {replace:true,expectedCoordinator:coordinator,expectedRoute:route})).rejects.toThrow(/권한 모드/);
+  await expect(s.call(setupCoordinator, {replace:true,expectedCoordinator:coordinator,expectedRoute:coordinatorRoute})).rejects.toThrow(/권한 모드/);
   expect(s.sessions.size).toBe(0);
 });
 
@@ -780,11 +971,50 @@ test("OpenCode and Copilot need their actual safe coordinator mode and a tool-ca
     expect(s.store.read().coordinator).toBe(coordinator);
     s.runtime.supportsMcpServers = true;
     const created = await s.call(setupCoordinator,input);
-    expect(s.sessions.size).toBe(1);
+    expect(s.sessions.size).toBe(2);
     expect(s.store.read().coordinator).toBe(created.sessionId);
     expect(s.sessions.get(created.sessionId)?.config.modeId).toBe(modeId);
     if (provider === "opencode") expect(s.sessions.get(created.sessionId)?.config.options).toEqual({auto_accept:false});
   }
+});
+
+test("explicit coordinator replacement supports a Codex alias alongside native Codex", async () => {
+  const s = scenario();
+  s.activity.providers = ["codex", "alternate-codex", "unknown"];
+  const sdk = { ...s.paseo, config: { get: async () => ({ config: { providers: { "alternate-codex": { extends: "codex" } } } }) } };
+  const preview = await s.call(operationState, {}, sdk);
+  expect(preview.catalog.find(m => m.provider === "alternate-codex")?.coordinatorMode?.id).toBe("auto-review");
+  expect(preview.catalog.find(m => m.provider === "unknown")?.coordinatorMode).toBeNull();
+  s.runtime.supportsMcpServers = false;
+  const input = { expectedCoordinator: coordinator, expectedRoute: {...alternate, provider: "alternate-codex"},
+    expectedModeId: "auto-review", replace: true, selection: "default" };
+  await expect(s.call(setupCoordinator, input, sdk)).rejects.toThrow(/도구 지원/);
+  expect(s.store.read().coordinator).toBe(coordinator);
+  expect(s.store.read().pendingCoordinator).toBeUndefined();
+  s.runtime.supportsMcpServers = true;
+  const replacement = await s.call(setupCoordinator, input, sdk);
+  expect(s.store.read().coordinator).toBe(replacement.sessionId);
+  expect(s.sessions.get(replacement.sessionId)?.config.provider).toBe("alternate-codex/" + alternate.model);
+  expect(s.store.read().routing.M?.[0]).toEqual(input.expectedRoute);
+  expect(s.sessions.size).toBe(2);
+});
+
+test("coordinator choices require tool injection and an enabled handoff tool", async () => {
+  const s = scenario();
+  s.activity.providers = ["codex", "alternate-codex"];
+  const config = {
+    mcp: { enabled: true, injectIntoAgents: false },
+    providers: { "alternate-codex": { extends: "codex", paseoTools: { disabledTools: ["read_board_conversation"] } } },
+  };
+  const sdk = { ...s.paseo, config: { get: async () => ({ config }) } };
+  const preview = () => s.call(operationState, {}, sdk);
+  expect((await preview()).catalog.every(model => !model.coordinatorMode)).toBe(true);
+  config.mcp.injectIntoAgents = true;
+  expect((await preview()).catalog.filter(model => model.coordinatorMode).map(model => model.provider)).toEqual(["codex"]);
+  s.runtime.supportsMcpServers = false;
+  await expect(s.call(setupCoordinator, {expectedCoordinator:coordinator, expectedRoute:coordinatorRoute, replace:true}, sdk))
+    .rejects.toThrow(/도구 지원/);
+  expect(s.store.read().coordinator).toBe(coordinator);
 });
 
 test("M prefers a verified native mode and falls back only when available defaults lack one, never for an unknown agent mode", async () => {
@@ -915,10 +1145,10 @@ test("a picked model with no saved M routing starts the list, and a full list dr
   const s = replacementScenario();
   await s.call(setupCoordinator, {...s.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
   // The board's own choice until now stays behind the pick, so losing the picked provider does not leave M empty.
-  expect(s.store.read().routing.M).toEqual([s.picked, route]);
+  expect(s.store.read().routing.M).toEqual([s.picked, coordinatorRoute]);
   const same = replacementScenario();
-  await same.call(setupCoordinator, {...same.replace, expectedRoute:route, expectedModeId:"auto-review", selection:"default"});
-  expect(same.store.read().routing.M).toEqual([route]);
+  await same.call(setupCoordinator, {...same.replace, expectedRoute:coordinatorRoute, expectedModeId:"auto-review", selection:"default"});
+  expect(same.store.read().routing.M).toEqual([coordinatorRoute]);
   const full = replacementScenario();
   const fallbacks = Array.from({length:12}, (_, index) => ({provider:"codex", model:"fixture-" + index, effort:null}));
   full.store.change(scope => { scope.routing.M = fallbacks; });
@@ -968,9 +1198,9 @@ test("a retry of the same picked replacement returns the same session, and a sta
   expect(retried).toMatchObject({sessionId:created.sessionId, reused:true, defaultSaved:true});
   expect(s.sessions.size).toBe(1);
   const saved = s.store.read();
-  expect(saved.routing.M).toEqual([s.picked, route]);
+  expect(saved.routing.M).toEqual([s.picked, coordinatorRoute]);
   // Another screen still shows the earlier coordinator and picks a different model.
-  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:route, expectedModeId:"auto-review", selection:"default"})).rejects.toThrow(/바뀌었습니다/);
+  await expect(s.call(setupCoordinator, {...s.replace, expectedRoute:coordinatorRoute, expectedModeId:"auto-review", selection:"default"})).rejects.toThrow(/바뀌었습니다/);
   expect(s.sessions.size).toBe(1);
   expect(s.store.read().coordinator).toBe(created.sessionId);
   expect(s.store.read().routing.M).toEqual(saved.routing.M);
@@ -1009,14 +1239,14 @@ test("the fallback kept behind a remembered pick is the model the board recommen
   const s = replacementScenario();
   // With more capacity on the other provider, the board itself would have chosen it.
   s.activity.quotas = {claude:95, codex:5};
-  await s.call(setupCoordinator, {...s.replace, expectedRoute:route, expectedModeId:"auto-review", selection:"default"});
-  expect(s.store.read().routing.M).toEqual([route, s.picked]);
+  await s.call(setupCoordinator, {...s.replace, expectedRoute:coordinatorRoute, expectedModeId:"auto-review", selection:"default"});
+  expect(s.store.read().routing.M).toEqual([coordinatorRoute, s.picked]);
   const plain = replacementScenario();
   plain.activity.quotas = {claude:95, codex:5};
   const state = await plain.call(operationState, {});
   await plain.call(setUsageRouting, {enabled:false, expectedRevision:state.revision});
   await plain.call(setupCoordinator, {...plain.replace, expectedRoute:s.picked, expectedModeId:"auto", selection:"default"});
-  expect(plain.store.read().routing.M).toEqual([s.picked, route]);
+  expect(plain.store.read().routing.M).toEqual([s.picked, coordinatorRoute]);
 });
 
 // The routing editor saves every change at once and undoes by saving the earlier list.
@@ -1093,4 +1323,16 @@ test("with every account turned off nothing is assigned, and an unknown account 
   await expect(s.call(setupCoordinator, {replace:true, expectedCoordinator:coordinator, expectedRoute:route, selection:"once"})).rejects.toThrow(/사용할 수 있는/);
   await expect(s.call(setProviderInclusion, {provider:"not-on-this-host", included:false, expectedRevision:state.revision})).rejects.toThrow(/실행기/);
   expect(s.sessions.size).toBe(0);
+});
+
+test("the plan keeps dispatch identifiers visible before a long host policy or session list", async () => {
+  const s = scenario();
+  const policy = "Check scope before dispatch. ".repeat(600);
+  writeFileSync(join(s.dir, "coordinator-start.md"), policy);
+  const plan = await s.tool("plan_board_assignment", {projectId});
+  const visible = JSON.stringify(plan).slice(0, 5000);
+  expect(visible).toContain(workspaceId);
+  expect(visible).toContain(projectId);
+  expect(visible).toContain(route.model);
+  expect(plan.hostInstructions.text.trim()).toBe(policy.trim());
 });

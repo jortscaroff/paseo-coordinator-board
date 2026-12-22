@@ -7,22 +7,27 @@ import { useBoardLanguage } from "./language";
 import { modelChoices, pickedRoute, type ModelDirectory } from "./model-choices";
 
 // Search and pick one model for a grade. Used to replace the coordinator and to add a routing candidate.
-export function ModelPicker({ data, grade, theme, taken, selected, disabled = false, onPick }: {
-  data: ModelDirectory; grade: Grade; theme: Theme; taken?: readonly RouteChoice[];
+export function ModelPicker({ data, grade, theme, candidates, selected, provider, disabled = false, showRouteStatus = true, onPick }: {
+  data: ModelDirectory; grade: Grade; theme: Theme; candidates?: readonly RouteChoice[];
+  provider?: string;
+  showRouteStatus?: boolean;
   selected?: Pick<RouteChoice, "provider" | "model"> | null; disabled?: boolean; onPick: (route: RouteChoice) => void;
 }) {
   const { t } = useBoardLanguage();
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(8);
   const c = theme.colors;
-  const view = modelChoices(data, grade, query, t, taken);
+  const view = modelChoices(data, grade, query, t, candidates);
+  const groups = provider ? view.groups.filter(group => group.provider === provider) : view.groups;
+  const count = groups.reduce((total, group) => total + group.rows.length, 0);
+  const hint = view.hint ?? (!count ? t("이 실행기에서 검색 결과가 없습니다.", "No matching models for this provider.") : null);
   let shown = 0;
   return <View style={{ gap: 6 }}>
     <TextInput accessibilityLabel={t("모델 검색", "Search models")} placeholder={t("실행기 또는 모델 검색", "Search providers or models")}
       style={{ color: c.foreground, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface0, borderRadius: 6, padding: 8 }}
       placeholderTextColor={c.foregroundMuted} value={query} onChangeText={value => { setQuery(value); setLimit(8); }} />
-    {view.hint && <Text style={{ color: c.foregroundMuted }}>{view.hint}</Text>}
-    {view.groups.map(group => {
+    {hint && <Text style={{ color: c.foregroundMuted }}>{hint}</Text>}
+    {groups.map(group => {
       const rows = group.rows.slice(0, Math.max(0, limit - shown));
       shown += rows.length;
       if (!rows.length) return null;
@@ -40,10 +45,14 @@ export function ModelPicker({ data, grade, theme, taken, selected, disabled = fa
         </View>}
         {rows.map(row => {
           const chosen = selected?.provider === row.provider && selected.model === row.model;
-          const name = view.titled ? row.label : row.provider + " / " + row.model;
+          const name = group.label + " / " + row.model;
           // The coordinator's row names the model for the next one. The session running now may use another.
-          const tags = [row.recommended && t("추천", "Recommended"),
-            row.current && (grade === "M" ? t("다음 교체에 씀", "Used for the next replacement") : t("사용 중", "In use"))].filter(Boolean).join(" · ");
+          const priority = data.routing[grade]
+            ? t(`${grade} · ${row.priority}순위`, `${grade} · Priority ${row.priority}`)
+            : t(`${grade} · 추천 ${row.priority}순위`, `${grade} · Suggested priority ${row.priority}`);
+          const tags = showRouteStatus ? [row.priority > 0 && priority,
+            row.recommended && t("추천", "Recommended"),
+            row.current && (grade === "M" ? t("다음 교체에 씀", "Used for the next replacement") : t("사용 중", "In use"))].filter(Boolean).join(" · ") : "";
           return <Pressable key={row.model} accessibilityRole="button"
             accessibilityLabel={[row.provider + " / " + row.model, tags, row.disabled].filter(Boolean).join(" · ")}
             accessibilityState={{ disabled: !!row.disabled || disabled, selected: chosen }} disabled={!!row.disabled || disabled}
@@ -56,7 +65,7 @@ export function ModelPicker({ data, grade, theme, taken, selected, disabled = fa
         })}
       </View>;
     })}
-    {view.count > limit && <View style={{ flexDirection: "row" }}><Button theme={theme} label={t("모델 더 보기", "Show more models")} onPress={() => setLimit(limit + 12)} /></View>}
-    {view.unavailable.map(item => <Text key={item.provider} style={{ color: c.foregroundMuted, fontSize: 12, opacity: 0.7 }}>{item.label} · {item.reason}</Text>)}
+    {count > limit && <View style={{ flexDirection: "row" }}><Button theme={theme} label={t("모델 더 보기", "Show more models")} onPress={() => setLimit(limit + 12)} /></View>}
+    {!provider && view.unavailable.map(item => <Text key={item.provider} style={{ color: c.foregroundMuted, fontSize: 12, opacity: 0.7 }}>{item.label} · {item.reason}</Text>)}
   </View>;
 }

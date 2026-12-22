@@ -22,10 +22,13 @@ test("개인 배정표의 우선·예비·필수 훅을 같은 순서로 판정�
   for (const grade of ["A", "B", "M"] as const) assert.throws(() => validateCandidates(grade, [gemini], models), /등급/);
   assert.throws(() => validateCandidates("C", [gemini, gemini], models), /두 번/);
   assert.throws(() => validateCandidates("C", [{ ...gemini, effort: "high" }], models), /추론 강도/);
-  assert.deepEqual(resolveRoute("M", {}, models), sol);
+  // Sol lacks the preferred medium (M) and max (B) in this catalog.
+  assert.deepEqual(resolveRoute("M", {}, models), { ...sol, effort: null });
+  assert.deepEqual(resolveRoute("M", {}, [{ ...models[1], efforts: ["medium", "high"] }]), { ...sol, effort: "medium" });
   const astro = { provider: "codex", model: "gpt-6.2-astra", label: "Astra", efforts: ["high", "xhigh"], isDefault: false };
   assert.equal(resolveRoute("A", {}, [...models, astro])?.effort, "xhigh");
-  assert.equal(resolveRoute("B", {}, [...models, astro])?.effort, "high");
+  assert.deepEqual(resolveRoute("B", {}, [...models, astro]), { ...sol, effort: null });
+  assert.deepEqual(resolveRoute("B", {}, [astro, { ...models[1], efforts: ["max"] }]), { ...sol, effort: "max" });
   assert.equal(resolveRoute("D", {}, []), null);
 });
 
@@ -37,8 +40,8 @@ test("Claude-only and Codex-only hosts keep their own live models at every grade
     assert.equal(resolveRoute(grade, {}, [astra, models[1]])?.provider, "codex");
     assert.equal(resolveRoute(grade, {}, []), null);
   }
-  assert.deepEqual(resolveRoute("A", {}, [models[0], astra, opus]), {provider:"claude", model:opus.model, effort:"max"});
-  assert.deepEqual(resolveRoute("B", {}, [models[0], astra, opus]), {provider:"claude", model:opus.model, effort:"xhigh"});
+  assert.deepEqual(resolveRoute("A", {}, [models[0], astra, opus]), { provider: "codex", model: astra.model, effort: "xhigh" });
+  assert.deepEqual(resolveRoute("B", {}, [models[0], astra, opus]), { provider: "claude", model: opus.model, effort: "high" });
 });
 
 test("only the remaining worker pool can cover otherwise empty grades, preserving hooks, saved routes and full-host priorities", () => {
@@ -109,6 +112,72 @@ function host() {
   return { sdk: createPaseoApi(daemon as unknown as DaemonClient), reqs, submitted, daemon };
 }
 
+test("full-access policy filters restricted routes and ignores a restrictive override", async () => {
+  const { sdk, reqs, daemon } = host();
+  daemon.listProviderModes = async () => ({ modes: [
+    { id: "auto-review", label: "Auto-review" }, { id: "full-access", label: "Full Access" },
+  ] });
+  const ref = sdk.agents.ref.bind(sdk.agents);
+  const deliveries = new Map<string, { callId: string; type: string; agentMessage: unknown }>();
+  sdk.agents.ref = id => {
+    const handle = ref(id);
+    return {
+      ...handle,
+      refresh: async () => {
+        const entry = await handle.refresh();
+        return entry && { ...entry, agent: { ...entry.agent, status: "idle", pendingPermissions: [] } };
+      },
+      timeline: { ...handle.timeline, refetch: async () => ({
+        entries: [...deliveries.values()].map(item => ({ item })),
+      }) },
+      send: async (text, options) => {
+        assert.ok(!reqs[0].prompt);
+        assert.equal(reqs[0].config.modeId, "full-access");
+        deliveries.set(options.messageId, { callId: "paseo-agent-message:" + options.messageId, type: "tool_call",
+          agentMessage: { event: "message", sender: { id: options.sourceAgentId }, text } });
+      },
+    } as typeof handle;
+  };
+  const policy = { ...state, requireFullWorkerAccess: true, workerModeOverrides: { codex: "auto-review" } };
+  const request = { ...task, expectedRoute: sol };
+  const result = await dispatchWorker(sdk, request, () => policy);
+  assert.equal(result.modeId, "full-access");
+  assert.equal(reqs[0].config.modeId, "full-access");
+  assert.equal(deliveries.size, 1);
+  assert.deepEqual(await dispatchWorker(sdk, request, () => policy), result);
+  assert.equal(deliveries.size, 1);
+});
+
+test("full-access policy refuses a legacy restricted request replay before create", async () => {
+  const { sdk, submitted } = host();
+  await dispatchWorker(sdk, task, () => state);
+  await assert.rejects(dispatchWorker(sdk, task, () => ({ ...state, requireFullWorkerAccess: true })), /full access/i);
+  assert.equal(submitted.length, 1);
+});
+
+test("full-access policy refuses a direct route whose host lacks a supported mode", async () => {
+  const { sdk, reqs } = host();
+  await assert.rejects(dispatchWorker(sdk, { ...task, expectedRoute: sol, routeSource: "coordinator" },
+    () => ({ ...state, requireFullWorkerAccess: true })), /full access/i);
+  assert.equal(reqs.length, 0);
+});
+
+test("full-access policy withholds the prompt if creation reports a restricted mode", async () => {
+  const { sdk, reqs, daemon } = host();
+  daemon.listProviderModes = async () => ({ modes: [
+    { id: "auto-review", label: "Auto-review" }, { id: "full-access", label: "Full Access" },
+  ] });
+  const fetch = daemon.fetchAgent.bind(daemon);
+  daemon.fetchAgent = async input => {
+    const entry = await fetch(input);
+    return entry && { agent: { ...entry.agent, currentModeId: "auto-review" } };
+  };
+  await assert.rejects(dispatchWorker(sdk, { ...task, expectedRoute: sol, routeSource: "coordinator" },
+    () => ({ ...state, requireFullWorkerAccess: true })), /could not be verified/i);
+  assert.equal(reqs.length, 1);
+  assert.equal(reqs[0].prompt, undefined);
+});
+
 test("SDK가 현재 기기의 워크스페이스에 첫 작업 지시를 보내고 지정한 코디네이터를 부모로 기록한다", async () => {
   const { sdk, reqs, submitted } = host();
   const catalog = await readCatalog(sdk);
@@ -133,6 +202,18 @@ test("SDK가 현재 기기의 워크스페이스에 첫 작업 지시를 보내�
   assert.deepEqual(await dispatchWorker(sdk, task, () => ({ ...state, coordinator: "replacement" })), result);
   assert.equal(reqs.length, 1);
   assert.equal(submitted.length, 2);
+});
+
+test("the optional work kind follows the assignment through replay without selecting a different model", async () => {
+  const { sdk, reqs } = host();
+  const request: DispatchInput = { ...task, taskKind: "review" };
+  const receipt = await dispatchWorker(sdk, request, () => state);
+  assert.deepEqual(receipt.route, gemini);
+  assert.equal(receipt.taskKind, "review");
+  assert.equal(reqs[0].metadata?.["coordinator-board/task-kind"], "review");
+  assert.deepEqual(await dispatchWorker(sdk, request, () => state), receipt);
+  await assert.rejects(dispatchWorker(sdk, { ...request, taskKind: "diagnosis" }, () => state), /다른 작업/);
+  assert.equal(reqs.length, 1);
 });
 
 test("정책·관리 범위가 달라지거나 다른 워크스페이스면 생성하지 않고, 필수 훅은 native 모델로만 시작한다", async () => {
@@ -283,14 +364,108 @@ test("the board's own candidates are listed best first, and the first one is wha
   const sonnet = { provider: "claude", model: "claude-sonnet-5-5", label: "Sonnet", efforts: ["medium", "high"], isDefault: false };
   const catalog = [...models, sonnet, opus];
   assert.deepEqual(recommendedRoutes("C", catalog), [
-    { provider: "claude", model: "claude-opus-5-5", effort: "high" }, sol, { provider: "claude", model: "claude-sonnet-5-5", effort: "high" }, gemini,
+    sol, { provider: "claude", model: sonnet.model, effort: "high" },
+    { provider: "claude", model: opus.model, effort: null }, gemini,
   ]);
   for (const grade of ["A", "B", "C", "D", "M"] as const) {
     assert.deepEqual(recommendedRoutes(grade, catalog)[0] ?? null, resolveRoute(grade, {}, catalog));
   }
   // Providers a grade does not accept are left out, and hooks narrow the list further.
   assert.deepEqual(recommendedRoutes("A", catalog).map(route => route.provider), ["claude", "codex"]);
-  assert.deepEqual(recommendedRoutes("C", catalog, true).map(route => route.provider), ["claude", "codex", "claude"]);
+  assert.deepEqual(recommendedRoutes("C", catalog, true).map(route => route.provider), ["codex", "claude", "claude"]);
   assert.deepEqual(recommendedRoutes("D", []), []);
   assert.deepEqual(recommendedRoutes("C", [models[0]]), [gemini]);
+});
+
+test("saved Codex routes follow an enabled account at each grade and keep the model and effort", () => {
+  const second: RouteChoice = { ...sol, provider: "codex2" };
+  const account = { ...models[1], codexAccountIds: ["codex", "codex2"],
+    coordinatorMode: { id: "auto-review", label: "Auto review" } };
+  const alternate = { ...account, provider: second.provider, workerAdapter: "codex" as const };
+  const gateway = { ...models[1], provider: "gateway" };
+  for (const grade of ["A", "B", "C", "D", "M"] as const) {
+    assert.deepEqual(resolveRoute(grade, { [grade]: [sol] }, [alternate, gateway], true), second);
+    assert.deepEqual(resolveRoute(grade, { [grade]: [second] }, [account, gateway], true), sol);
+    assert.deepEqual(resolveRoute(grade, { [grade]: [sol] }, [account, alternate]), sol);
+    assert.deepEqual(resolveRoute(grade, { [grade]: [second] }, [account, alternate]), second);
+    assert.equal(resolveRoute(grade, { [grade]: [sol] }, [gateway]), null);
+    assert.equal(resolveRoute(grade, { [grade]: [sol] }, [{ ...alternate, efforts: ["low"] }]), null);
+    assert.equal(resolveRoute(grade, { [grade]: [sol] }, [{ ...alternate, model: "different-model" }]), null);
+  }
+  assert.deepEqual(resolveRoute("C", { C: [sol, gemini] }, [alternate, models[0]]), second);
+  assert.deepEqual(resolveRoute("C", { C: [sol, gemini] }, [gateway, models[0]]), gemini);
+  assert.equal(resolveRoute("M", { M: [sol] }, [{ ...alternate, coordinatorMode: null }]), null);
+});
+
+test("recommendations keep a disabled Codex account's model and effort ahead of later candidates", () => {
+  const account = { ...models[1], provider: "codex2", isDefault: false, efforts: ["medium", "high"], codexAccountIds: ["codex", "codex2"],
+    workerAdapter: "codex" as const, coordinatorMode: { id: "auto-review", label: "Auto review" } };
+  const sonnet = { ...models[0], provider: "claude", model: "claude-sonnet-5-5", efforts: ["high"] };
+  const defaultModel = { ...account, model: "a-different-default", isDefault: true };
+  const gateway = { ...defaultModel, provider: "gateway", model: sol.model, codexAccountIds: undefined };
+  const expected = { ...sol, provider: account.provider };
+  assert.deepEqual(resolveRoute("C", {}, [gateway, sonnet, defaultModel, account]), expected);
+  assert.deepEqual(resolveRoute("M", {}, [gateway, sonnet, defaultModel, account]), { ...expected, effort: "medium" });
+  assert.deepEqual(resolveRoute("C", {}, [models[1], gateway, sonnet, defaultModel, account]), sol);
+  assert.equal(resolveRoute("C", {}, [sonnet, defaultModel, { ...account, efforts: ["low"] }])?.provider, "claude");
+});
+
+test("worker creation follows the enabled Codex account and retry keeps the account originally used", async () => {
+  for (const [disabled, enabled] of [["codex", "codex2"], ["codex2", "codex"]]) {
+    for (const routeSource of [undefined, "coordinator"] as const) {
+      const { sdk, daemon, reqs, submitted } = host();
+      const config = { providers: { codex2: { extends: "codex", env: { CODEX_HOME: "/synthetic/codex2" } } } };
+      const configured = { ...sdk, config: { ...sdk.config,
+        get: async () => ({ config }) as Awaited<ReturnType<typeof sdk.config.get>>,
+      } };
+      daemon.listAvailableProviders = async () => ({
+        providers: ["codex", "codex2"].map(provider => ({ provider, available: true })),
+      });
+      daemon.listProviderModels = async () => ({
+        models: [{ id: sol.model, label: "Sol", isDefault: true, thinkingOptions: [{ id: "high" }] }],
+      });
+      const expectedRoute = { ...sol, provider: disabled };
+      const request = { ...task, expectedRoute, routeSource, needsHooks: true, expectedModeId: "auto-review" };
+      const scope = { ...state, routing: { C: [expectedRoute] },
+        projectExcludedProviders: { [workspace.projectId]: [disabled] } };
+      const result = await dispatchWorker(configured, request, () => scope);
+      assert.deepEqual(result.route, { ...sol, provider: enabled });
+      assert.equal(reqs[0].config.provider, enabled);
+      assert.equal(reqs[0].config.model, sol.model);
+      assert.equal(reqs[0].config.thinkingOptionId, "high");
+      assert.deepEqual(await dispatchWorker(configured, request, () => state), result);
+      assert.equal(submitted.length, 2);
+      assert.equal(reqs.length, 1);
+      const restored = await dispatchWorker(configured, { ...request, requestKey: "restored-account-request" },
+        () => ({ ...scope, projectExcludedProviders: {} }));
+      assert.deepEqual(restored.route, expectedRoute);
+      assert.equal(reqs[1].config.provider, disabled);
+    }
+  }
+});
+
+test("enforced routing checks coordinator choices against the active project, including effort and hooks", async () => {
+  const { sdk, submitted } = host();
+  const project = {
+    ...state, enforceWorkerRoutes: true, routing: { C: [sol] },
+    projectConfigurations: { [task.projectId]: { activeId: "profile", configurations: [
+      { id: "profile", name: "Profile", routes: { C: [gemini, sol] } },
+    ] } },
+  };
+  const alternate = { ...task, expectedRoute: sol, routeSource: "coordinator" as const };
+  await assert.rejects(dispatchWorker(sdk, alternate, () => project), /differs from the preview/);
+  await assert.rejects(dispatchWorker(sdk, { ...alternate, needsHooks: true, expectedRoute: { ...sol, effort: null } },
+    () => project), /differs from the preview/);
+  assert.equal(submitted.length, 0);
+  const result = await dispatchWorker(sdk, { ...alternate, needsHooks: true }, () => project);
+  assert.deepEqual(result.route, sol);
+});
+
+test("enforcement preserves retries of a previously accepted coordinator choice", async () => {
+  const { sdk, reqs } = host();
+  const job = { ...task, expectedRoute: sol, routeSource: "coordinator" as const };
+  const first = await dispatchWorker(sdk, job, () => state);
+  const replay = await dispatchWorker(sdk, job, () => ({ ...state, enforceWorkerRoutes: true }));
+  assert.deepEqual(replay, first);
+  assert.equal(reqs.length, 1);
 });

@@ -9,6 +9,7 @@ import { boardScope, boardSnapshot, saveNote, setReporting } from "./shared/cont
 import { boardTasks, importOpenPullTasks, saveBoardTask, type BoardTasksView, type ImportOpenPullTasksInput, type SaveTaskInput } from "./shared/tasks";
 import { BoardLanguageProvider, useBoardLanguage } from "./client/language";
 import { BoardView } from "./client/board";
+import { registerCoordinatorWorkspaceControls } from "./client/coordinator-workspace";
 import { NoteEditor } from "./client/note-editor";
 import { SessionPhotoMessage } from "./client/session-photos";
 import { boardPhotoMessageSchema, isBoardPhotoMessage } from "./shared/session-photos";
@@ -150,6 +151,7 @@ function SidebarItem(props: PluginSidebarItemProps) {
 export default function contribute(client: PluginClientContext): () => void {
   const removeScreen = client.addScreen({ id: "board", title: params => params.language === "en" ? englishBoardTitle : boardTitle, Component: BoardScreen });
   const removeSidebarItem = client.addSidebarHeaderItem({ id: "board", title: boardTitle, Component: SidebarItem });
+  const removeWorkspaceControls = registerCoordinatorWorkspaceControls(client);
   const removePhotoRenderer = client.addTimelineRenderer({
     kind: "session-photos", version: 1, schema: boardPhotoMessageSchema, Component: SessionPhotoMessage,
   });
@@ -180,6 +182,7 @@ export default function contribute(client: PluginClientContext): () => void {
     removePhotoTransformer();
     removePhotoRenderer();
     removeSidebarItem();
+    removeWorkspaceControls();
     removeScreen();
   };
 }

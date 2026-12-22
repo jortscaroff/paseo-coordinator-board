@@ -8,16 +8,17 @@ export type OperationsRead = {
   request: number;
   data: Operations | null;
   loading: boolean;
+  failed?: boolean;
 };
 
 export function updateOperationsRead(
   previous: OperationsRead | null, scope: OperationsScope, request: number, result: Operations | "loading" | "failed",
 ): OperationsRead {
   const data = typeof result === "object" ? result : previous?.scope === scope ? previous.data : null;
-  return { scope, request, data, loading: result === "loading" };
+  return { scope, request, data, loading: result === "loading", failed: result === "failed" };
 }
 
 export function canEditOperations(read: OperationsRead | null, selectedProject: string | null, active: Selection, request: number) {
-  return !!read?.data && !read.loading && read.request === request && read.scope === active.readScope
+  return !!read?.data && !read.loading && !read.failed && read.request === request && read.scope === active.readScope
     && selectedProject === active.selectedProject;
 }

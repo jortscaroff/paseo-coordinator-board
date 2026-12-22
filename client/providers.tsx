@@ -19,15 +19,16 @@ function roles(id: string, catalog: CatalogModel[], t: Translate, projectScope: 
   const worker = grades.length === 4 ? "A~D" : grades.join("·");
   const scope = [t(`작업 ${worker}`, `Work ${worker}`)];
   if (!projectScope && eligibleProvider("M", id, false, catalog)) scope.push(t("운영 M", "Coordinator M"));
-  if (eligibleProvider("D", id, true)) scope.push(t("필수 훅", "Required hooks"));
+  if (eligibleProvider("D", id, true, catalog)) scope.push(t("필수 훅", "Required hooks"));
   return scope.join(" / ");
 }
 
-export function ProviderSettings({ providers, catalog, theme, busy, change, overrides, setMode, projectExclusions }: {
+export function ProviderSettings({ providers, catalog, theme, busy, change, overrides, setMode, projectExclusions, requireFullWorkerAccess }: {
   providers: Provider[]; catalog: CatalogModel[];
   theme: Theme;
   busy: boolean;
   overrides?: Record<string,string>;
+  requireFullWorkerAccess?: boolean;
   projectExclusions?: readonly string[];
   change: (provider: string, included: boolean) => void;
   setMode: (provider: string, mode: string | null) => void;
@@ -56,8 +57,14 @@ export function ProviderSettings({ providers, catalog, theme, busy, change, over
         <Text selectable style={{ fontSize: 12, color: c.foregroundMuted }}>{provider.id} · {catalogStatus(provider, t)}</Text>
         {(!projectExclusions || isIncluded(provider)) &&
           <Text style={{ fontSize: 12, color: c.foregroundMuted }}>{roles(provider.id, catalog, t, !!projectExclusions)}</Text>}
-        {!projectExclusions && overrides && (provider.workerModes?.length || Object.hasOwn(overrides, provider.id) || recommendedWorkerMode(provider.id)) ? <WorkerPermissions
+        {requireFullWorkerAccess && provider.status === "ready" && isIncluded(provider) && <Text style={{ fontSize: 12, color: c.foregroundMuted }}>
+          {provider.workerModes?.length
+            ? t(`새 작업자 권한 · ${provider.workerModes[0].label} (필수)`, `New worker permissions · ${provider.workerModes[0].label} (required)`)
+            : t("작업 배정에 필요한 전체 접근 권한을 제공하지 않습니다.", "No Full Access mode available for worker assignments.")}
+        </Text>}
+        {!requireFullWorkerAccess && !projectExclusions && overrides && (provider.workerModes?.length || Object.hasOwn(overrides, provider.id) || recommendedWorkerMode(provider.id, catalog)) ? <WorkerPermissions
           provider={provider.id} modes={provider.workerModes} selected={Object.hasOwn(overrides, provider.id) ? overrides[provider.id] : undefined}
+          recommended={recommendedWorkerMode(provider.id, catalog)}
           theme={theme} busy={busy} save={setMode} /> : null}
         {projectExclusions ? <ProjectProviderInclusion {...{ provider, theme, busy, change }} excluded={projectExclusions.includes(provider.id)} /> :
           !provider.included && <Text style={{ fontSize: 12, color: c.statusWarning }}>
@@ -89,13 +96,13 @@ function ProjectProviderInclusion({ provider, excluded, theme, busy, change }: {
   </>;
 }
 
-function WorkerPermissions({provider, modes, selected, theme, busy, save}: {
-  provider: string; modes: Provider["workerModes"]; selected?: string;
+function WorkerPermissions({provider, modes, selected, recommended, theme, busy, save}: {
+  provider: string; modes: Provider["workerModes"]; selected?: string; recommended?: string;
   theme: Theme; busy: boolean; save: (provider: string, mode: string | null) => void;
 }) {
   const { t } = useBoardLanguage();
   const [open, setOpen] = useState(false);
-  const current = selected ?? recommendedWorkerMode(provider);
+  const current = selected ?? recommended;
   const label = modes?.find(m => m.id === current)?.label ?? current ?? t("실행기 기본", "Provider default");
   return <View style={{ gap: 5 }}>
     <Button theme={theme} label={t(`새 작업 세션 권한 · ${label}`, `New worker permissions · ${label}`)}
@@ -107,8 +114,8 @@ function WorkerPermissions({provider, modes, selected, theme, busy, save}: {
           onPress={() => save(provider, mode.id)} />)}
         {selected !== undefined && <Button theme={theme} label={t("권장 모드 복원","Restore recommended mode")} disabled={busy} onPress={() => save(provider, null)} />}
       </View>
-      {provider === "codex" && modes?.some(m => m.id === "full-access") &&
-        <Text style={{color:theme.colors.foregroundMuted}}>{t("Full Access를 고르면 새 Codex 작업자가 샌드박스 밖에서도 명령을 실행할 수 있습니다.", "Full Access lets new Codex workers run commands outside the sandbox.")}</Text>}
+      {modes?.some(m => m.id === "full-access") &&
+        <Text style={{color:theme.colors.foregroundMuted}}>{t("Full Access를 고르면 새 작업자가 샌드박스 밖에서도 명령을 실행할 수 있습니다.", "Full Access lets new workers run commands outside the sandbox.")}</Text>}
     </>}
   </View>;
 }

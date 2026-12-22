@@ -5,7 +5,7 @@ import { z } from "zod";
 import { sessionLinkSchema } from "../shared/session-links";
 import {clarificationCard, clarificationEntry} from "../shared/clarifications";
 import { decisionSchema, decisionFields, decisionRequest } from "../shared/decision-actions";
-import { dispatchInputSchema, projectExcludedProvidersSchema, projectRoutingSchema, routePolicySchema, workerModeProvider } from "../shared/dispatch";
+import { dispatchInputSchema, projectConfigurationsSchema, projectExcludedProvidersSchema, projectRoutingSchema, routePolicySchema, taskKindSchema, workerGradeSchema, workerModeProvider } from "../shared/dispatch";
 import { pullMergeActivity, repositoryOverride } from "../shared/prs";
 import { replyDetails } from "../shared/reply-history";
 import { factSchema } from "../shared/board-facts";
@@ -84,6 +84,8 @@ const savedChangeRequest = pullChangeRequestSchema.extend({ response: z.string()
 const coordinatorConfig = z.object({ provider: z.string(), thinkingOptionId: z.string().optional(), modeId: z.string().optional() });
 const schema = z.object({
   projects: z.array(z.string()), coordinator: z.string().nullable(),
+  enforceWorkerRoutes: z.boolean().default(false),
+  requireFullWorkerAccess: z.boolean().default(false),
   workerModeOverrides: z.record(workerModeProvider, z.string().min(1).max(256)).default({}),
   pullMergeHistory: z.record(z.string(), pullMergeActivity.extend({
     notificationCoordinator: z.string().nullable().optional(),
@@ -117,12 +119,20 @@ const schema = z.object({
   routing: routePolicySchema.default({}),
   projectRouting: tolerantRecord(projectRoutingSchema.valueType, projectRoutingSchema.keyType),
   projectExcludedProviders: tolerantRecord(projectExcludedProvidersSchema.valueType, projectExcludedProvidersSchema.keyType),
+  projectConfigurations: projectConfigurationsSchema.default({}),
   excludedProviders: z.array(z.string().min(1).max(256)).default([]),
   usageRouting: z.boolean().default(true),
   routingRevision: z.number().int().nonnegative().default(0),
   assignmentHosts: z.record(hostIdentity, assignmentPolicy).default({}),
   assignmentRevision: z.number().int().nonnegative().default(0),
   assignmentNotice: assignmentNotice.optional(),
+  workerWatchScopes: tolerantRecord(z.number().nonnegative()),
+  workerWatches: tolerantRecord(z.object({
+    fingerprint: z.string(), coordinator: z.string(),
+    turnId: z.string().optional(),
+    retry: z.object({ callId: z.string(), since: z.number(), attempted: z.boolean() }).optional(),
+    terminalAttempted: z.literal(true).optional(),
+  })),
   dispatchReceipts: z.record(z.string().uuid(), z.object({
     fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
     projectId: z.string(),
@@ -134,6 +144,7 @@ const schema = z.object({
     createdAt: z.iso.datetime().optional(),
     requestKey: dispatchInputSchema.shape.requestKey.optional(),
     routeSource: z.enum(["board", "coordinator"]).optional(),
+    taskKind: taskKindSchema.optional(), grade: workerGradeSchema.optional(),
   })).default({}),
   dispatchTombstones: z.record(z.string().uuid(), z.object({
     serverId: hostIdentity,
@@ -141,6 +152,16 @@ const schema = z.object({
     requestKey: dispatchInputSchema.shape.requestKey.optional(),
     retiredAt: z.iso.datetime(),
   })).default({}),
+  placementRecoveries: z.record(z.string().uuid(), z.object({
+    coordinatorId: hostIdentity,
+    projectId: dispatchInputSchema.shape.projectId,
+    serverId: hostIdentity,
+    sourceProjectId: dispatchInputSchema.shape.projectId,
+    workspaceId: dispatchInputSchema.shape.workspaceId,
+    requestKey: dispatchInputSchema.shape.requestKey,
+    recordedAt: z.iso.datetime(),
+    state: z.enum(["waiting", "claimed"]),
+  })).default({}).catch({}),
   answers: z.record(z.string(), z.object({ version: z.string(), noteRevision: z.number().optional() })).default({}),
   clarifications:z.record(z.string(),clarificationEntry.extend({
     card:clarificationCard,fingerprint:z.string(),bodyHash:z.string(),sourceSessionId:z.string().nullable(),
@@ -198,15 +219,37 @@ export type Preferences = z.infer<typeof schema>;
 
 
 export type DispatchReceipt = Preferences["dispatchReceipts"][string];
+export type PlacementRecovery = Preferences["placementRecoveries"][string];
 
 export const maxDispatchReceipts = 256;
 export const maxDispatchTombstones = 1024;
 const dispatchRetentionMs = 30 * 24 * 60 * 60 * 1000;
 
+export function isCurrentPlacementRecovery(scope: Preferences, id: string, denied: PlacementRecovery, now = Date.now()) {
+  const host = scope.assignmentHosts[denied.serverId];
+  const receipt = scope.dispatchReceipts[id];
+  return scope.coordinator === denied.coordinatorId && scope.projects.includes(denied.projectId) &&
+    host?.enabled && host.pairs[denied.projectId] === denied.sourceProjectId &&
+    Date.parse(denied.recordedAt) > now - dispatchRetentionMs && !scope.dispatchTombstones[id] &&
+    (!receipt || (!receipt.delivered && receipt.remote && receipt.location.serverId === denied.serverId &&
+      receipt.projectId === denied.projectId && receipt.sourceProjectId === denied.sourceProjectId && receipt.workspaceId === denied.workspaceId));
+}
+
+export function prunePlacementRecoveries(scope: Preferences, now = Date.now()) {
+  let changed = false;
+  for (const [id, denied] of Object.entries(scope.placementRecoveries)) {
+    if (isCurrentPlacementRecovery(scope, id, denied, now)) continue;
+    delete scope.placementRecoveries[id];
+    changed = true;
+  }
+  return changed;
+}
+
 export function retireDispatchReceipt(scope: Preferences, id: string, now = Date.now()) {
   const { location, requestKey } = scope.dispatchReceipts[id];
   scope.dispatchTombstones[id] = { serverId: location.serverId, requestKey, retiredAt: new Date(now).toISOString() };
   delete scope.dispatchReceipts[id];
+  delete scope.workerWatches[id];
 }
 
 export function pruneDispatchTombstones(scope: Preferences, now = Date.now()) {
@@ -248,7 +291,10 @@ export function isManagedCoordinator(scope: Preferences, id: string | null) {
 }
 
 export function setCoordinator(scope: Preferences, id: string | null) {
-  if (scope.coordinator !== id) delete scope.factCycle;
+  if (scope.coordinator !== id) {
+    delete scope.factCycle;
+    scope.placementRecoveries = {};
+  }
   scope.coordinator = id;
   // A person's new selection supersedes any creation still in progress.
   delete scope.pendingCoordinator;
@@ -256,7 +302,13 @@ export function setCoordinator(scope: Preferences, id: string | null) {
 }
 
 export class PreferenceStore {
+  private readonly coordinatorListeners = new Set<(scope: Preferences) => void>();
+
   constructor(private readonly path: string) {}
+  onCoordinatorChange(listener: (scope: Preferences) => void) {
+    this.coordinatorListeners.add(listener);
+    return () => { this.coordinatorListeners.delete(listener); };
+  }
   get directory() { return dirname(this.path); }
   read(): Preferences {
     try { return schema.parse(JSON.parse(readFileSync(this.path, "utf8"))); }
@@ -267,11 +319,16 @@ export class PreferenceStore {
   }
   readDispatchScope() {
     const scope = this.read();
-    if (pruneDispatchReceipts(scope)) this.change(pruneDispatchReceipts);
+    const pruned = pruneDispatchReceipts(scope);
+    if (prunePlacementRecoveries(scope) || pruned) this.change(current => {
+      pruneDispatchReceipts(current);
+      prunePlacementRecoveries(current);
+    });
     return scope;
   }
   change(edit: (value: Preferences) => void) {
     const value = this.read();
+    const previous = value.coordinator;
     edit(value);
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const temp = this.path + "." + randomUUID();
@@ -279,5 +336,6 @@ export class PreferenceStore {
       writeFileSync(temp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
       renameSync(temp, this.path);
     } finally { rmSync(temp, { force: true }); }
+    if (value.coordinator !== previous) for (const listener of this.coordinatorListeners) listener(value);
   }
 }

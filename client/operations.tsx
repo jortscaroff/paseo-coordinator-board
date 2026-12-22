@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Text, View } from "react-native";
 import {
   operationState,
+  changeProjectConfiguration,
   requestWork,
   setupCoordinator,
   setProviderInclusion,
@@ -12,7 +13,7 @@ import {
   updateRouting,
 } from "../shared/operations";
 import { canEditOperations, updateOperationsRead, type OperationsRead, type OperationsScope } from "./operations-read";
-import { resolveRoute } from "../shared/dispatch";
+import { resolveRoute, type RouteChoice } from "../shared/dispatch";
 import { Button, SessionChip, type Theme } from "./controls";
 import { PhotoComposer, usePhotoDraft } from "./photo-composer";
 import { setUsageRouting } from "../shared/usage-routing";
@@ -21,12 +22,14 @@ import { ProviderSettings } from "./providers";
 import { FactReplyControls } from "./fact-reply-controls";
 import { MergeJudgmentControls } from "./merge-judgment-controls";
 import { CoordinatorPinControls } from "./coordinator-pin";
-import { CoordinatorReplace } from "./coordinator-replace";
+import { offeredPick, replacementMode } from "./replace-options";
+import { CoordinatorModelPicker, CoordinatorReplace } from "./coordinator-replace";
+import { ProjectConfigurationPicker } from "./project-configurations";
 import { RetiredCoordinator } from "./retired-coordinator";
-import { RouteEditor, routeName, wrap, type RoutingSave } from "./route-editor";
+import { RouteEditor, wrap, type RoutingSave } from "./route-editor";
 import { useBoardLanguage } from "./language";
 import { projectFilterNames } from "./model";
-import { explainEmptyRoute, projectRoutingSettings } from "./route-options";
+import { projectRoutingSettings } from "./route-options";
 import { DigestFeedback, type CoordinatorAction, type DigestRequest } from "./digest-request";
 import { SentRequestHistory } from "./sent-requests";
 import { WorkPlacement } from "./dispatch-hosts";
@@ -34,6 +37,7 @@ import type { TaskPlatform } from "../shared/host-assignment";
 
 type Props = {
   theme: Theme;
+  hostId?: string;
   settings: boolean;
   coordinator: string | null;
   configured: boolean;
@@ -45,13 +49,14 @@ type Props = {
   digest: DigestRequest;
 };
 
-export function OperationsPanel({ theme, settings, coordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+export function OperationsPanel({ theme, hostId, settings, coordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
   const { t, language, languageReady } = useBoardLanguage();
   const fetchState = useRpc(operationState),
     setup = useRpc(setupCoordinator),
     includeProvider = useRpc(setProviderInclusion),
     saveWorkerMode = useRpc(setWorkerMode),
     changeUsageRouting = useRpc(setUsageRouting),
+    changeConfiguration = useRpc(changeProjectConfiguration),
     savePolicy = useRpc(updateRouting);
   const [selectedProject, setProject] = useState<string | null>(null);
   const view = settings ? "settings" : configured && !coordinator ? "setup" : null;
@@ -60,6 +65,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     if (!view || (view === "settings" && scopeChanging)) return null;
     return { view, membership };
   }, [view, membership, scopeChanging]);
+  const [setupPick, setSetupPick] = useState<RouteChoice | null>(null);
+  useEffect(() => { setSetupPick(null); }, [view, hostId]);
   const [read, setRead] = useState<OperationsRead | null>(null);
   const data = read?.scope === readScope ? read.data : null;
   const loading = !!readScope && (read?.scope !== readScope || read.loading);
@@ -199,9 +206,9 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     }
   }
   if (!settings && !configured && !coordinator) return null;
-  const model = data && resolveRoute("M", data.routing, data.catalog, false, data.usageRouting ? data.usage : undefined);
-  const mode = data?.coordinatorMode;
-  const modeText = mode ? t(`도구 권한 · ${mode.label}`, `Tool permissions · ${mode.label}`) : t("권한 모드를 확인할 수 없습니다. 설정에서 실행기·모델을 새로 고쳐 주세요.", "Permission mode unavailable. Refresh providers and models in Settings.");
+  const choice = offeredPick(data, setupPick);
+  const model = choice ?? (data && resolveRoute("M", data.routing, data.catalog, false, data.usageRouting ? data.usage : undefined));
+  const mode = data && model ? replacementMode(data, model.provider) : null;
   const color = theme.colors.foreground;
   const muted = theme.colors.foregroundMuted;
   const section = { gap: 10, backgroundColor: theme.colors.surface1, padding: 14, borderRadius: 10 };
@@ -214,7 +221,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   function connect() {
     if (!model || !mode || !configured || !languageReady || loading || activeSettings.current.readScope !== readScope) return;
     void act(
-      () => setup({ expectedCoordinator: coordinator, replace: !!coordinator, expectedRoute: model, expectedModeId: mode.id, language }),
+      () => setup({ expectedCoordinator: coordinator, replace: !!coordinator, expectedRoute: model, expectedModeId: mode.id, language,
+        ...(choice ? { selection: "once" as const } : {}) }),
       t("운영 세션을 연결했습니다.", "Coordinator session connected."),
     ).then((result) => {
       if (result && live.current) {
@@ -230,7 +238,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   const routingSettings = data && !projectUnavailable ? projectRoutingSettings(data, projectId) : null;
   const projectExclusions = routingSettings?.projectExclusions;
   const canEditProviders = !projectId || projectExclusions !== undefined;
-  const settingsDisabled = busy || loading;
+  const settingsDisabled = busy || loading || !!read?.failed;
   function settingsAreCurrent() {
     return !!routingSettings && !settingsDisabled && canEditOperations(read, projectId, activeSettings.current, generation.current);
   }
@@ -260,7 +268,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     <View style={section}>
       <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
         <Text accessibilityRole="header" style={heading}>{t("Paseo 실행기", "Paseo providers")}</Text>
-        <Button theme={theme} label={loading ? t("실행기 조회 중…", "Loading providers\u2026") : t("실행기·모델 새로 고침", "Refresh providers and models")} disabled={!readScope || settingsDisabled} onPress={() => void refresh()} />
+        <Button theme={theme} label={loading ? t("실행기 조회 중…", "Loading providers\u2026") : t("실행기·모델 새로 고침", "Refresh providers and models")} disabled={!readScope || busy || loading} onPress={() => void refresh()} />
       </View>
       {!readScope && <Text style={{ color: muted }}>{t("프로젝트 목록을 확인하고 있습니다.", "Waiting for the managed project list.")}</Text>}
       {routingSettings && <Text style={{ color: muted }}>{!canEditProviders
@@ -268,8 +276,12 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
         : projectExclusions
           ? t("이 프로젝트의 A~D 작업은 보드의 실행기 설정을 따릅니다. 이 프로젝트에서만 실행기를 제외할 수 있습니다.", "This project inherits the board's providers for worker grades A through D. You can exclude providers for this project.")
           : t("이 설정은 호스트 전체에 적용됩니다. 새로 발견한 실행기는 기본으로 포함됩니다.", "These settings apply across the host. New providers are included by default.")}</Text>}
+      {data?.enforceWorkerRoutes && <Text style={{ color: muted }}>
+        {t("작업자는 해당 프로젝트의 등급별 순서로만 배정됩니다. 코디네이터가 이 순서를 바꿀 수 없습니다.",
+          "Workers follow the project’s grade order. The coordinator cannot override that order.")}
+      </Text>}
       {canEditProviders && data && routingSettings && <ProviderSettings theme={theme} providers={data.providers} catalog={routingSettings.data.catalog} busy={settingsDisabled}
-        projectExclusions={projectExclusions} overrides={data.workerModeOverrides}
+        projectExclusions={projectExclusions} overrides={data.workerModeOverrides} requireFullWorkerAccess={data.requireFullWorkerAccess}
         setMode={async (provider, modeId) => {
           if (!settingsAreCurrent() || projectId) return;
           const result = await act(() => saveWorkerMode({ provider, modeId, expectedRevision: data.revision }),
@@ -307,13 +319,25 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     <View style={section}>
       <Text accessibilityRole="header" style={heading}>{t("모델 배정", "Model routing")}</Text>
       <Text style={{ color: muted }}>{t("어떤 일에 어떤 모델을 쓰는지 한눈에 보고, 그 줄에서 바로 바꿉니다. 바꾼 내용은 바로 저장되어 다음 배정부터 적용됩니다.", "See which model each kind of work uses and change it on its row. Changes are saved at once and apply from the next assignment.")}</Text>
-      {routingSettings && <RouteEditor key={JSON.stringify(projectId)} data={routingSettings.data} projectId={projectId}
+      {read?.failed && <Button theme={theme} disabled={busy || loading} label={t("최신 배정 설정 다시 불러오기", "Reload routing settings before editing")} onPress={() => void refresh()} />}
+      {projectId && routingSettings && data?.projectConfigurations && <ProjectConfigurationPicker key={projectId} data={routingSettings.data} projectId={projectId}
+        theme={theme} disabled={settingsDisabled} change={async input => {
+          if (!settingsAreCurrent()) return false;
+          const result = await act(() => changeConfiguration(input),
+            input.action === "set-speed" ? t("작업 속도를 저장했습니다.", "Worker speed saved.")
+              : input.action === "set-model-speed" ? t("모델 속도를 저장했습니다.", "Model speed saved.")
+              : t("모델 설정을 적용했습니다.", "Model configuration activated."), "routing");
+          if (live.current) await refresh(!!result);
+          return !!result?.ok;
+        }} />}
+      {feedbackArea === "routing" && feedback}
+      {routingSettings && <RouteEditor key={JSON.stringify([projectId, projectId && data?.projectConfigurations?.[projectId]?.activeId])}
+        data={routingSettings.data} projectId={projectId}
         theme={theme} busy={settingsDisabled} save={(grade, candidates, expectedRevision) => {
           if (!projectId) return saveRouting({ grade, candidates, expectedRevision });
           if (grade !== "M") return saveRouting({ grade, candidates, expectedRevision, projectId });
           return Promise.resolve({ ok: false, message: t("코디네이터 모델은 보드 설정에서 바꿔 주세요.", "Change the coordinator model in board settings."), revision: null });
         }} />}
-      {feedbackArea === "routing" && feedback}
     </View>
     {configured && coordinator && <CoordinatorReplace theme={theme} coordinator={coordinator} data={data} loading={loading} disabled={busy}
       reload={() => void refresh()} onReplaced={refreshBoard}
@@ -348,11 +372,14 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       </View>
       <Text style={{ color: muted }}>{!configured ? t("설정에서 관리할 프로젝트를 선택해 주세요.", "Choose a project to manage in Settings.") : t("작업 요청은 코디네이터에게 전달됩니다.", "Work requests go to the coordinator.")}</Text>
     </> : <>
-      <Text style={{ color: muted }}>{loading ? t("사용할 수 있는 모델을 확인하고 있습니다.", "Checking available models\u2026") :
-        model ? t(`연결된 모델로 운영 세션을 만듭니다 · ${routeName(model, t)}`, `Create a coordinator session with ${routeName(model, t)}`) :
-        data ? explainEmptyRoute(data, "M", t) : t("설정에서 실행기와 모델을 새로 고쳐 주세요.", "Refresh providers and models in Settings.")}</Text>
-      {!loading && model && <Text style={{ color: muted }}>{modeText}</Text>}
-      <View style={wrap}><Button theme={theme} label={data?.routing.M ? t("저장한 모델로 시작", "Start with saved model") : t("추천 설정으로 시작", "Start with recommended settings")} disabled={busy || loading || !model || !mode || !languageReady} onPress={connect} /></View>
+      <CoordinatorModelPicker theme={theme} data={data} loading={loading} blocked={busy || loading || !languageReady}
+        choice={choice} target={model} onPick={setSetupPick} />
+      <View style={wrap}>
+        <Button theme={theme} label={choice ? t("선택한 모델로 시작", "Start with selected model")
+          : data?.routing.M ? t("저장한 모델로 시작", "Start with saved model") : t("추천 설정으로 시작", "Start with recommended settings")}
+          disabled={busy || loading || !model || !mode || !languageReady} onPress={connect} />
+        {choice && <Button theme={theme} label={t("선택 취소", "Clear selection")} disabled={busy} onPress={() => setSetupPick(null)} />}
+      </View>
     </>}
     {feedback}
     {coordinator && <SentRequestHistory theme={theme} coordinator={coordinator} open={openCoordinator} refreshKey={sendAttempts} />}

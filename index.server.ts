@@ -50,10 +50,17 @@ import { changeQueueView, changeRequestHistory, confirmChangeRequest, PullChange
 import { pullJudgmentKey } from "./shared/pull-judgments";
 import { operatingDirectories, operatingDirectory } from "./server/operating-folders";
 import { CoordinatorToolStamps, readCoordinatorTools } from "./server/coordinator-tools";
+import { registerCoordinatorWorkspace } from "./server/coordinator-workspace";
 import { coveredSessionIds, decorateReviewWait, reviewWaitThreshold } from "./server/review-wait";
 import { answeredRequests } from "./shared/answered-requests";
+import { workerWatchTick } from "./shared/worker-watch";
+import { WorkerWatch } from "./server/worker-watch";
+import { BoardWaits } from "./server/board-waits";
+import { recoverPlacement } from "./server/placement-recovery";
+import { registerWorkerLaunchGuard } from "./server/worker-launch-guard";
 
 export default function contribute(server: PluginServerContext) {
+  const removeWorkerLaunchGuard = registerWorkerLaunchGuard(server);
   server.registerSettings(hostVisibility);
   server.registerSettings(answeredRequests);
   const queueSettings = server.registerSettings(parallelWait);
@@ -71,6 +78,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(importOpenPullTasks, async (input) => tasks.importOpenPulls(input, "person"));
 
   const prefs = new PreferenceStore(join(dataDir, "scope.json"));
+  registerCoordinatorWorkspace(server, prefs);
+  const workerWatch = new WorkerWatch(prefs, Date.now, recoverPlacement);
   const toolStamps = new CoordinatorToolStamps(prefs);
   const reader = new ConversationReader();
   const projectRoots = new ProjectRootReader();
@@ -103,6 +112,12 @@ export default function contribute(server: PluginServerContext) {
     return result;
   });
   const prs = new ProjectPullRequests(prefs);
+  const waits = new BoardWaits(prefs, prs);
+  const stopWaits = waits.register(server);
+  server.handle(workerWatchTick, (input, { paseo }) => {
+    void waits.resume(paseo).catch(() => console.warn("Could not resume Board waits."));
+    return workerWatch.tick(paseo, input);
+  });
   const tracked = new TrackedDecisionStore(join(dataDir, "tracked-decisions.json"),
     selected => readProjectDecisionSources(join(dataDir, "tracked-sources.json"), selected));
   const mergeNotifications = new MergeNotifications(prefs,(target,coordinator)=>tracked.mergeRecipient(target,coordinator),
@@ -125,6 +140,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   async function buildSnapshot(paseo: PluginHandlerContext["paseo"], refreshPulls=false) {
+    waits.attach(paseo);
     // GitHub can take seconds even when Paseo already knows the current sessions.
     // Start both paths together, and consume both rejections via Promise.all.
     const catalogRead = paseo.projects.list();
@@ -426,6 +442,7 @@ export default function contribute(server: PluginServerContext) {
     await mergeNotifications.resume(context.paseo,event.agent.id);
   };
   const removeMergeTurn = server.addHook("agent.turn.after", async (event, context) => {
+    operations.finishTurn(event.agent.id);
     await Promise.all([
       onRecipientAvailable(event, context),
       recordDigestCompletion(prefs, context.paseo, event).catch(() => console.warn("Could not record the completed digest.")),
@@ -668,6 +685,6 @@ export default function contribute(server: PluginServerContext) {
   const removeReport = attachReportTool(server, notes);
   const reviewContext = async () => ({ thresholdHours: await staleHours(),
     covered: coveredSessionIds(tracked.read(new Set(prefs.read().projects), [], { items: [], projects: [] }).items) });
-  const removeCoordinator = attachCoordinatorTools(server, prefs, reader, [...operations.tools, facts.tool, trackedReviewTool(prefs, tracked, prs, reader, invalidateCount), judgePullTool(prefs, prs, invalidateCount, undefined, {hints:(selected, id) => tracked.ownerHints(selected, id)}), judgeOpenQuestionTool(prefs, invalidateCount), listOpenQuestionsTool(prefs)], toolStamps, reviewContext);
-  return () => { removeMergeTurn(); removeMergePermission(); removeReplyClose(); removeReplyArchive(); removeCoordinator(); removeReport(); };
+  const removeCoordinator = attachCoordinatorTools(server, prefs, reader, [...operations.tools, facts.tool, trackedReviewTool(prefs, tracked, prs, reader, invalidateCount), judgePullTool(prefs, prs, invalidateCount, undefined, {hints:(selected, id) => tracked.ownerHints(selected, id)}), judgeOpenQuestionTool(prefs, invalidateCount), listOpenQuestionsTool(prefs), waits.tool], toolStamps, reviewContext);
+  return () => { stopWaits(); operations.dispose(); removeMergeTurn(); removeMergePermission(); removeReplyClose(); removeReplyArchive(); removeCoordinator(); removeReport(); removeWorkerLaunchGuard(); };
 }

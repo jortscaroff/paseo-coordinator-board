@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Preferences } from "./preferences";
 
@@ -10,6 +11,8 @@ const maxBootstrapBytes = 16 * 1024;
 const hidden = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
 export type BootstrapExtra = { text: string; truncated: boolean };
+export const maxAssignmentPolicyBytes = 64 * 1024;
+const cleanHostText = (raw: string) => raw.replace(/\r\n?/g, "\n").replace(hidden, "").trim();
 export type OpenCards = { decisions: number; ledger: number };
 export type StartPromptInput = {
   language: "ko" | "en";
@@ -19,11 +22,46 @@ export type StartPromptInput = {
 };
 
 export function cleanBootstrapText(raw: string, cut = false): BootstrapExtra | null {
-  const text = raw.replace(/\r\n?/g, "\n").replace(hidden, "").trim();
+  const text = cleanHostText(raw);
   if (!text) return null;
   const chars = Array.from(text);
   if (chars.length <= maxBootstrapChars && !cut) return { text, truncated: false };
   return { text: chars.slice(0, maxBootstrapChars).join("").trimEnd(), truncated: true };
+}
+
+// Dispatch compares all bytes of the policy. The startup excerpt has its own smaller display limit.
+export function readAssignmentPolicy(directory: string): { text: string; revision: string } | null {
+  const path = join(directory, bootstrapFileName);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT" && !lstatSync(path, { throwIfNoEntry: false })) return null;
+    throw new Error("호스트 지침 파일을 읽을 수 없습니다. / The assignment policy file could not be read.");
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxAssignmentPolicyBytes) {
+      throw new Error("배정 지침은 64 KiB 이하의 일반 파일이어야 합니다. / Use a regular assignment policy file of at most 64 KiB.");
+    }
+    const bytes = Buffer.alloc(stat.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, length);
+      if (!count) break;
+      length += count;
+    }
+    if (length !== stat.size || fstatSync(fd).ctimeMs !== stat.ctimeMs) {
+      throw new Error("읽는 동안 배정 지침이 바뀌었습니다. / The assignment policy changed during the read. Plan again.");
+    }
+    const contents = bytes.subarray(0, length);
+    let text: string;
+    try { text = cleanHostText(new TextDecoder("utf-8", { fatal: true }).decode(contents)); }
+    catch { throw new Error("배정 지침 파일은 UTF-8이어야 합니다. / Use UTF-8 for the assignment policy file."); }
+    return text ? { text, revision: createHash("sha256").update(contents).digest("hex") } : null;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // A missing, unreadable or non-file entry is the same as no extra instructions.

@@ -39,6 +39,9 @@ required = {
     "client/permission-request-summary.tsx", "shared/permission-summary.ts", "shared/shell-permission-command.ts",
     "shared/permission-read-options.ts", "shared/permission-read-paths.ts", "shared/permission-command-effects.ts",
     "shared/work-status.ts", "shared/tasks.ts", "server/tasks.ts", "client/work-items.ts", "client/task-items.ts", "client/work-list.tsx", "client/task-editor.tsx",
+    "server/assignment-plan.ts", "server/board-waits.ts", "server/board-wait-sources.ts", "server/board-wait-store.ts",
+    "server/board-job.ts", "shared/board-waits.ts", "templates/resume-waits.mjs",
+    "server/coordinator-workspace.ts", "shared/coordinator-workspace.ts", "client/coordinator-workspace.tsx",
     "package.json", "LICENSE", "OVERVIEW.md", "README.md", "templates/coordinator-session.md",
     "third-party/better-paseo/LICENSE", "THIRD_PARTY_NOTICES.md", "assets/preview.png",
 }

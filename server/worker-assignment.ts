@@ -5,13 +5,36 @@ import { discoverBoardSessions, withRemoteReadHost } from "./board-sessions";
 import {
   countActiveSessions, PlacementError, readHostInventory, registeredAssignmentHosts, withAssignmentHost, type HostSdk,
 } from "./host-assignment";
-import { creationUuid, dispatchWorker, sendRemoteAssignment } from "./dispatch";
-import { maxDispatchReceipts, pruneDispatchReceipts, type DispatchReceipt, type Preferences, type PreferenceStore } from "./preferences";
+import { creationUuid, dispatchWorker, sendWorkerAssignment } from "./dispatch";
+import {
+  isCurrentPlacementRecovery, maxDispatchReceipts, pruneDispatchReceipts, prunePlacementRecoveries,
+  type DispatchReceipt, type PlacementRecovery, type Preferences, type PreferenceStore,
+} from "./preferences";
 
 type PlacementRequest = { platform?: TaskPlatform; host?: string; expectedHostId?: string };
 type RegisteredHosts = Awaited<ReturnType<typeof registeredAssignmentHosts>>;
 const projectRequired = "이 호스트에서 관리할 프로젝트를 먼저 선택해 주세요. / Select a project managed by this board first.";
 const keyConflict = "이미 다른 작업에 사용한 요청입니다. 새 작업으로 시작해 주세요. / This request key belongs to a different task. Start a new request.";
+
+class PinnedCapacityError extends PlacementError {
+  constructor(readonly serverId: string, readonly sourceProjectId: string, readonly workspaces: readonly string[]) {
+    super("at-capacity");
+  }
+}
+
+function recordCapacityRejection(scope: Preferences, error: PinnedCapacityError, job: DispatchInput, coordinatorId: string) {
+  if (!error.workspaces.includes(job.workspaceId)) return;
+  const id = creationUuid(job.requestKey, "agent");
+  const denied: PlacementRecovery = {
+    coordinatorId, projectId: job.projectId, serverId: error.serverId, sourceProjectId: error.sourceProjectId,
+    workspaceId: job.workspaceId, requestKey: job.requestKey, recordedAt: new Date().toISOString(), state: "waiting",
+  };
+  if (!isCurrentPlacementRecovery(scope, id, denied)) return;
+  prunePlacementRecoveries(scope);
+  if (!scope.placementRecoveries[id] && Object.keys(scope.placementRecoveries).length < maxDispatchReceipts) {
+    scope.placementRecoveries[id] = denied;
+  }
+}
 
 function localServerId(paseo: HostSdk, coordinator: string | null) {
   try { return coordinator ? paseo.agents.ref(coordinator).address.serverId : undefined; }
@@ -54,7 +77,16 @@ export async function planWorkerPlacement(paseo: HostSdk, scope: Preferences, pr
   const picked = request.expectedHostId
     ? assignmentHost(candidates, { ...request, platform: request.platform ?? "any" })
     : byPreference;
-  if ("failure" in picked) throw new PlacementError(picked.failure);
+  if ("failure" in picked) {
+    if (picked.failure === "at-capacity" && (request.expectedHostId || request.host)) {
+      const uncapped = assignmentHost(candidates.map(host => ({ ...host, limit: null })),
+        { ...request, platform: request.platform ?? "any" });
+      if ("host" in uncapped && !uncapped.host.local && uncapped.host.projectId) {
+        throw new PinnedCapacityError(uncapped.host.id, uncapped.host.projectId, uncapped.host.workspaces);
+      }
+    }
+    throw new PlacementError(picked.failure);
+  }
   const { host } = picked;
   const reason = "host" in byPreference && byPreference.host.id === host.id ? byPreference.reason : "previewed-host";
   return {
@@ -70,11 +102,13 @@ export async function planWorkerPlacement(paseo: HostSdk, scope: Preferences, pr
 
 function dispatchScope(scope: Preferences, coordinator: string) {
   return { projects: scope.projects, routing: scope.routing, projectRouting: scope.projectRouting, projectExcludedProviders: scope.projectExcludedProviders,
+    projectConfigurations: scope.projectConfigurations,
+    enforceWorkerRoutes: scope.enforceWorkerRoutes,
     coordinator, excludedProviders: scope.excludedProviders,
-    usageRouting: scope.usageRouting, workerModeOverrides: scope.workerModeOverrides };
+    usageRouting: scope.usageRouting, workerModeOverrides: scope.workerModeOverrides, requireFullWorkerAccess: scope.requireFullWorkerAccess };
 }
 
-async function verifyOtherHosts(paseo: HostSdk, registered: RegisteredHosts, destinationId: string | undefined, sessionId: string) {
+export async function verifyOtherHosts(paseo: HostSdk, registered: RegisteredHosts, destinationId: string | undefined, sessionId: string) {
   const peers = registered.filter(host => host.online && (destinationId ? host.id !== destinationId : !host.local));
   if (!peers.length) return;
   const results = await Promise.allSettled(peers.map(async host => host.local
@@ -96,12 +130,13 @@ export class WorkerAssignment {
     // A fresh load measurement and the creation occupy the same queue. A second
     // board request sees the first session even when the destination has a limit of one.
     const next = this.queue.then(() => this.recordFailure(job.projectId, job,
-      () => this.create(paseo, job, coordinator, ownerScope)));
+      () => this.create(paseo, job, coordinator, ownerScope), { job, coordinator }));
     this.queue = next.then(() => {}, () => {});
     return next;
   }
 
-  private async recordFailure<T>(projectId: string, request: PlacementRequest, run: () => Promise<T>) {
+  private async recordFailure<T>(projectId: string, request: PlacementRequest, run: () => Promise<T>,
+    assignment?: { job: DispatchInput; coordinator: string }) {
     try { return await run(); }
     catch (error) {
       if (error instanceof PlacementError) {
@@ -109,6 +144,9 @@ export class WorkerAssignment {
           if (scope.projects.includes(projectId)) scope.assignmentNotice = {
             projectId, platform: request.platform ?? "any", failure: error.failure, ...(request.host && { host: request.host }),
           };
+          if (assignment && error instanceof PinnedCapacityError && (assignment.job.expectedHostId || assignment.job.host)) {
+            recordCapacityRejection(scope, error, assignment.job, assignment.coordinator);
+          }
         });
         this.invalidate();
       }
@@ -178,7 +216,7 @@ export class WorkerAssignment {
       retain = !planned.localOnly;
       receipt = { fingerprint, projectId: job.projectId, sourceProjectId: planned.sourceProjectId, workspaceId: job.workspaceId,
         remote: !!planned.serverId, location: planned.location, createdAt: new Date().toISOString(), requestKey: job.requestKey,
-        routeSource: job.routeSource ?? "board" };
+        routeSource: job.routeSource ?? "board", ...(job.taskKind && { taskKind: job.taskKind, grade: job.grade }) };
       originServerId = planned.originServerId;
       limit = initial.assignmentHosts[planned.location.serverId]?.limit ?? null;
     }
@@ -190,10 +228,10 @@ export class WorkerAssignment {
           ...(receipt.remote && {
             parentServerId: originServerId,
             receiptFingerprint: receipt.fingerprint,
-            deliver: async (_worker, parent, id, text) => {
+            deliver: async (_worker, parent, id, text, requiredMode) => {
               if (this.store.read().dispatchReceipts[sessionId]?.delivered) return;
               if (parent !== coordinator) throw new PlacementError("placement-changed");
-              await sendRemoteAssignment(sdk, sessionId, parent, originServerId, id, text, () => checkScope(ownerScope()));
+              await sendWorkerAssignment(sdk, sessionId, parent, originServerId, id, text, () => checkScope(ownerScope()), requiredMode);
               this.markDelivered(sessionId, fingerprint);
             },
           }),
@@ -201,7 +239,12 @@ export class WorkerAssignment {
             if (!previous) await verifyOtherHosts(paseo, registered, receipt.location.serverId, sessionId);
             if (limit !== null && !(await sdk.agents.ref(sessionId).refresh())?.agent) {
               const running = await countActiveSessions(sdk).catch(() => { throw new PlacementError("load-unavailable"); });
-              if (running >= limit) throw new PlacementError("at-capacity");
+              if (running >= limit) {
+                if (receipt.remote && (job.expectedHostId || job.host)) {
+                  throw new PinnedCapacityError(receipt.location.serverId, receipt.sourceProjectId, [receipt.workspaceId]);
+                }
+                throw new PlacementError("at-capacity");
+              }
             }
             if (!retain) { checkScope(ownerScope()); return; }
             const current = ownerScope();

@@ -36,7 +36,9 @@ function setup() {
     agents: { create: async input => {
       creations.push(input);
       await effects.beforeCreate(input.agentId);
-      agents.set(input.agentId, { id: input.agentId, workspaceId: ws.id, metadata: input.metadata, pendingPermissions: [], status: "idle" });
+      agents.set(input.agentId, { id: input.agentId, workspaceId: ws.id, metadata: input.metadata, pendingPermissions: [], status: "idle",
+        provider: input.config.provider.split("/", 1)[0], currentModeId: input.config.modeId,
+        capabilities: { supportsToolInvocations: true, supportsMcpServers: true } });
       await effects.afterCreate(input.agentId);
     } },
   };

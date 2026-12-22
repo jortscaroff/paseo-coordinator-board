@@ -23,6 +23,8 @@ function usage(providerId: string, remainingPct: number, extra: Partial<AccountU
 const opus: RouteChoice = { provider: "claude", model: "claude-opus-5-5", effort: "high" };
 const sol: RouteChoice = { provider: "codex", model: "gpt-6.2-sol", effort: "high" };
 const sonnet: RouteChoice = { provider: "claude", model: "claude-sonnet-5-5", effort: "high" };
+// The Opus fixture lacks the recommended medium effort for grade C.
+const defaultOpus = { ...opus, effort: null };
 const gemini: RouteChoice = { provider: "cursor", model: "gemini-4-neon-high", effort: null };
 function directory(extra: Partial<Parameters<typeof routingOverview>[0]> = {}) {
   return {
@@ -56,14 +58,14 @@ test("the overview has one row per grade, each with what the grade is for, in bo
 test("an unsaved grade shows the board's own choice and the fallbacks behind it", () => {
   const row = routingRow(directory(), "C");
   expect(row.mode).toBe("recommended");
-  expect(row.active).toEqual(opus);
-  expect(row.candidates.map(candidate => candidate.route)).toEqual([opus, sol, sonnet, gemini]);
+  expect(row.active).toEqual(sol);
+  expect(row.candidates.map(candidate => candidate.route)).toEqual([sol, sonnet, defaultOpus, gemini]);
   expect(row.candidates.map(candidate => candidate.active)).toEqual([true, false, false, false]);
   expect(row.fallbacks).toBe(3);
   expect(row.notice).toBeNull();
   // Grades that do not accept every provider list only what they can use.
   expect(routingRow(directory(), "A").candidates.map(candidate => candidate.route.provider)).toEqual(["claude", "codex"]);
-  expect(routingRow(directory(), "M").candidates.map(candidate => candidate.route.provider)).toEqual(["claude", "codex"]);
+  expect(routingRow(directory(), "M").candidates.map(candidate => candidate.route.provider)).toEqual(["codex", "claude"]);
 });
 
 test("a saved list is shown as saved, with the first usable candidate in use", () => {
@@ -93,25 +95,26 @@ test("when the first saved candidate cannot be used, the row says why and names 
 });
 
 test("a grade decided by remaining usage says so, and a saved list is never overridden by usage", () => {
-  const reports = [usage("claude", 5), usage("codex", 90)];
+  const reports = [usage("claude", 90), usage("codex", 5)];
   const row = routingRow(directory({ usageRouting: true, usage: reports }), "C");
   expect(row.mode).toBe("usage");
-  expect(row.active).toEqual(sol);
+  expect(row.active).toEqual(sonnet);
   // The candidate in use is listed first: that is the order a first change would save.
-  expect(row.candidates.map(candidate => candidate.route)).toEqual([sol, opus, sonnet, gemini]);
+  expect(row.candidates.map(candidate => candidate.route)).toEqual([sonnet, sol, defaultOpus, gemini]);
   expect(row.candidates.map(candidate => candidate.active)).toEqual([true, false, false, false]);
   expect(row.fallbacks).toBe(3);
   expect(routingRow(directory({ usageRouting: false, usage: reports }), "C").mode).toBe("recommended");
-  expect(routingRow(directory({ usageRouting: true, usage: [usage("claude", 90), usage("codex", 5)] }), "C").mode).toBe("recommended");
-  const saved = routingRow(directory({ usageRouting: true, usage: reports, routing: { C: [opus, sol] } }), "C");
-  expect(saved).toMatchObject({ mode: "custom", active: opus });
+  expect(routingRow(directory({ usageRouting: true, usage: [usage("claude", 5), usage("codex", 90)] }), "C").mode).toBe("recommended");
+  const saved = routingRow(directory({ usageRouting: true, usage: reports, routing: { C: [sol, sonnet] } }), "C");
+  expect(saved).toMatchObject({ mode: "custom", active: sol });
   for (const t of [ko, en]) expect(new Set((["recommended", "custom", "usage"] as const).map(m => modeLabel(m, t))).size).toBe(3);
 });
 
 test("a host with one provider, or none, still fills every row", () => {
   const single = directory({ providers: [provider("codex")], catalog: [model("codex", "gpt-6.2-sol", { coordinatorMode: mode("auto-review") })] });
+  const efforts = { A: "high", B: null, C: "high", D: "high", M: "medium" };
   for (const row of routingOverview(single)) {
-    expect(row.active).toEqual(sol);
+    expect(row.active).toEqual({ ...sol, effort: efforts[row.grade] });
     expect(row.fallbacks).toBe(0);
     expect(row.mode).toBe("recommended");
   }
@@ -125,19 +128,19 @@ test("a host with one provider, or none, still fills every row", () => {
 });
 
 test("the first change to an unsaved grade starts from the candidates the person was looking at", () => {
-  expect(editableCandidates(directory(), "C")).toEqual([opus, sol, sonnet, gemini]);
+  expect(editableCandidates(directory(), "C")).toEqual([sol, sonnet, defaultOpus, gemini]);
   expect(editableCandidates(directory({ routing: { C: [gemini] } }), "C")).toEqual([gemini]);
 });
 
 test("a first change on a grade decided by usage keeps the model in use instead of returning to the board's first", () => {
-  const byUsage = directory({ usageRouting: true, usage: [usage("claude", 3), usage("codex", 90)] });
-  expect(boardCandidates(byUsage, "C")).toEqual([sol, opus, sonnet, gemini]);
+  const byUsage = directory({ usageRouting: true, usage: [usage("claude", 90), usage("codex", 3)] });
+  expect(boardCandidates(byUsage, "C")).toEqual([sonnet, sol, defaultOpus, gemini]);
   // Changing only the second candidate's effort saves a list that still starts with the model in use.
-  const next = setEffort(editableCandidates(byUsage, "C"), 1, "xhigh");
-  expect(next).toEqual([sol, { ...opus, effort: "xhigh" }, sonnet, gemini]);
-  expect(routingRow({ ...byUsage, routing: { C: next } }, "C")).toMatchObject({ mode: "custom", active: sol });
+  const next = setEffort(editableCandidates(byUsage, "C"), 1, "medium");
+  expect(next).toEqual([sonnet, { ...sol, effort: "medium" }, defaultOpus, gemini]);
+  expect(routingRow({ ...byUsage, routing: { C: next } }, "C")).toMatchObject({ mode: "custom", active: sonnet });
   // Without usage in play the board's own order stands.
-  expect(boardCandidates(directory({ usageRouting: false, usage: byUsage.usage }), "C")).toEqual([opus, sol, sonnet, gemini]);
+  expect(boardCandidates(directory({ usageRouting: false, usage: byUsage.usage }), "C")).toEqual([sol, sonnet, defaultOpus, gemini]);
   expect(boardCandidates(directory({ providers: [], catalog: [] }), "C")).toEqual([]);
   // The row remembers that the change left usage-based selection, so it can say so.
   const edits = saveSucceeded({}, "C", [], now, true);
@@ -259,14 +262,14 @@ test("models are grouped under their provider, with the recommendation first", (
   const view = modelChoices(directory(), "C", "");
   expect(view.titled).toBe(true);
   expect(names(view.groups)).toEqual([
-    ["claude", "claude-opus-5-5", "claude-sonnet-5-5"], ["codex", "gpt-6.2-sol", "gpt-6-luna"], ["cursor", "gemini-4-neon-high"],
+    ["codex", "gpt-6.2-sol", "gpt-6-luna"], ["claude", "claude-sonnet-5-5", "claude-opus-5-5"], ["cursor", "gemini-4-neon-high"],
   ]);
-  expect(view.groups[0]).toMatchObject({ label: "Claude Code" });
+  expect(view.groups[1]).toMatchObject({ label: "Claude Code" });
   expect(view.groups[0].rows[0]).toMatchObject({ recommended: true, current: true, disabled: null });
   expect(view.groups.flatMap(group => group.rows).filter(row => row.recommended)).toHaveLength(1);
-  // The provider holding the model in use comes first.
+  // The current provider follows the recommendation when they differ.
   const saved = modelChoices(directory({ routing: { C: [gemini] } }), "C", "");
-  expect(saved.groups.map(group => group.provider)).toEqual(["claude", "cursor", "codex"]);
+  expect(saved.groups.map(group => group.provider)).toEqual(["codex", "cursor", "claude"]);
   expect(saved.groups[1].rows[0]).toMatchObject({ current: true, recommended: false });
 });
 
@@ -279,7 +282,7 @@ test("a host with one provider shows its models without a group title", () => {
   expect(names(modelChoices(single, "C", "").groups)).toEqual([["codex", "gpt-6.2-sol", "gpt-6-luna"]]);
 });
 
-test("models a grade cannot use, and models already listed, are dimmed with the reason", () => {
+test("ineligible models explain why and existing candidates remain editable", () => {
   const high = modelChoices(directory(), "A", "");
   expect(high.groups.at(-1)!.rows[0].disabled).toContain("다른 실행기");
   const coordinator = modelChoices(directory(), "M", "");
@@ -288,11 +291,13 @@ test("models a grade cannot use, and models already listed, are dimmed with the 
   const twice = routingRow(directory({ routing: { C: [opus, { ...opus, effort: "xhigh" }] } }), "C");
   expect(new Set(twice.candidates.map(candidate => JSON.stringify(candidate.route))).size).toBe(2);
   expect(modelChoices(directory(), "M", "", en).groups.at(-1)!.rows[0].disabled).toContain("coordinator mode");
-  const yielded = modelChoices(directory({ catalog: [model("claude", "claude-opus-5-5"), model("opencode", "open-1", { coordinatorMode: mode("build") })],
+  const selectable = modelChoices(directory({ catalog: [model("claude", "claude-opus-5-5"), model("opencode", "open-1", { coordinatorMode: mode("build") })],
     providers: [provider("claude"), provider("opencode")] }), "M", "");
-  expect(yielded.groups.at(-1)!.rows[0].disabled).toContain("다른 실행기");
+  expect(selectable.groups.find(group => group.provider === "opencode")?.rows[0].disabled).toBeNull();
+  expect(selectable.groups.find(group => group.provider === "claude")?.rows[0].recommended).toBe(true);
   const taken = modelChoices(directory(), "C", "", ko, [sol]);
-  expect(taken.groups.find(group => group.provider === "codex")!.rows.map(row => [row.model, row.disabled])).toEqual([["gpt-6-luna", null], ["gpt-6.2-sol", "이미 후보에 있음"]]);
+  expect(taken.groups.find(group => group.provider === "codex")!.rows.map(row => [row.model, row.priority, row.disabled]))
+    .toEqual([["gpt-6.2-sol", 1, null], ["gpt-6-luna", 0, null]]);
 });
 
 test("providers with no usable models explain why, and search covers names and labels", () => {
@@ -304,7 +309,7 @@ test("providers with no usable models explain why, and search covers names and l
   expect(view.unavailable.map(item => [item.provider, item.reason])).toEqual([
     ["codex", "자동 배정에서 꺼짐"], ["grok", "연결을 확인할 실행기"], ["broken", "모델 조회 실패"], ["empty", "선택할 모델 없음"]]);
   expect(names(modelChoices(directory(), "C", "luna").groups)).toEqual([["codex", "gpt-6-luna"]]);
-  expect(names(modelChoices(directory(), "C", " CLAUDE code ").groups)).toEqual([["claude", "claude-opus-5-5", "claude-sonnet-5-5"]]);
+  expect(names(modelChoices(directory(), "C", " CLAUDE code ").groups)).toEqual([["claude", "claude-sonnet-5-5", "claude-opus-5-5"]]);
   const none = modelChoices(directory(), "C", "no such model");
   expect(none).toMatchObject({ groups: [], count: 0 });
   expect(none.hint).toContain("검색");
@@ -317,7 +322,7 @@ test("only the efforts a model supports are offered, and a picked model starts w
   expect(routeEfforts(data, opus)).toEqual([null, "high", "xhigh"]);
   expect(routeEfforts(data, gemini)).toEqual([null]);
   expect(routeEfforts(data, { provider: "codex", model: "retired-model" })).toEqual([]);
-  expect(pickedRoute(data, "B", "claude", "claude-opus-5-5")).toEqual({ ...opus, effort: "xhigh" });
+  expect(pickedRoute(data, "B", "claude", "claude-opus-5-5")).toEqual(opus);
   // The recommended effort for this grade is one the model does not offer here, so the provider's default applies.
   expect(pickedRoute(data, "A", "claude", "claude-opus-5-5")).toEqual({ ...opus, effort: null });
   expect(pickedRoute(data, "C", "claude", "claude-sonnet-5-5")).toEqual(sonnet);
@@ -344,5 +349,7 @@ test("a provider's remaining usage is shown only when one fresh account report c
   expect(providerHeadroom([usage("claude", 40, { windows: [{ id: "weekly", label: "Weekly", remainingPct: 40, resetsAt: "2020-01-01T00:00:00Z", summary: true }] })], "claude")).toBeNull();
   expect(providerHeadroom([usage("codex", 40)], "claude")).toBeNull();
   expect(providerHeadroom(undefined, "claude")).toBeNull();
-  expect(modelChoices(directory({ usage: [usage("codex", 61)] }), "C", "").groups.map(group => group.headroom)).toEqual([null, 61, null]);
+  const view = modelChoices(directory({ usage: [usage("codex", 61)] }), "C", "");
+  expect(Object.fromEntries(view.groups.map(group => [group.provider, group.headroom])))
+    .toEqual({ codex: 61, claude: null, cursor: null });
 });

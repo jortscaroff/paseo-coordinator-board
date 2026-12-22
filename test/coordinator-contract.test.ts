@@ -71,7 +71,7 @@ test("every board tool is an action, and the guide repeats the tool's own descri
   const overview = JSON.parse((await guide.execute({}, context)).text);
   const named = tools.filter(tool => tool.name !== boardGuideName && tool.name !== boardActionName);
   // Actions with no tool definition of their own run through board_action only. They come after the tools.
-  const onlyActions = ["judge_open_question", "list_open_questions"];
+  const onlyActions = ["judge_open_question", "list_open_questions", "wait_for_board_event"];
   expect(overview.actions.map((action: any) => action.name)).toEqual([...named.map(tool => tool.name), ...onlyActions]);
   expect(overview.actions.filter((action: any) => action.tool === false).map((action: any) => action.name)).toEqual(onlyActions);
   // An action only through board_action gives the guide a revision, so a running conversation is told to read it once.
@@ -80,9 +80,17 @@ test("every board tool is an action, and the guide repeats the tool's own descri
     const topic = JSON.parse((await guide.execute({ topic: tool.name }, context)).text);
     // The descriptions keep their full guidance, so a new conversation misses no rule.
     expect(tool.description.length).toBeGreaterThan(150);
-    expect(topic.usage).toBe(tool.description);
     expect(topic.input.type).toBe("object");
-    expect(topic.onlyThroughBoardAction).toEqual([]);
+    if (tool.name === "assign_board_worker") {
+      expect(topic.usage).toContain("job.taskKind");
+      expect(topic.onlyThroughBoardAction).toEqual(["job.taskKind"]);
+    } else if (tool.name === "plan_board_assignment") {
+      expect(topic.usage).toContain("baseRevision");
+      expect(topic.onlyThroughBoardAction).toEqual(["incremental", "incremental.baseRevision"]);
+    } else {
+      expect(topic.usage).toBe(tool.description);
+      expect(topic.onlyThroughBoardAction).toEqual([]);
+    }
   }
 });
 
@@ -90,7 +98,7 @@ test("the assignment route fields pass through board_action", async () => {
   const tools = await coordinatorTools();
   const action = tools.find(tool => tool.name === boardActionName);
   const job = {
-    projectId: "alpha", workspaceId: "workspace-1", grade: "B", title: "Check subtitles", prompt: "Check the subtitle timing.",
+    projectId: "alpha", workspaceId: "workspace-1", grade: "B", taskKind: "review", title: "Check subtitles", prompt: "Check the subtitle timing.",
     requestKey: "request-key-0001", expectedHostId: "host-a",
     expectedRoute: { provider: "provider-a", model: "model-a", effort: null }, routeSource: "coordinator",
   };
@@ -103,4 +111,7 @@ test("the assignment route fields pass through board_action", async () => {
   expect(refused.isError).toBe(true);
   expect(refused.text).toContain("job.routeSource");
   expect(refused.text).toContain("\"routeSource\"");
+  const unknownKind = await action.execute({ action: "assign_board_worker", input: { job: { ...job, taskKind: "unknown" } } }, outsider);
+  expect(unknownKind.isError).toBe(true);
+  expect(unknownKind.text).toContain("job.taskKind");
 });

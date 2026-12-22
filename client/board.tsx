@@ -493,6 +493,8 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
             {snapshot ? t("갱신 실패 · 이전 결과 표시 · 오류 상세", "Refresh failed · Showing last result · Details") : t("조회 실패 · 오류 상세", "Could not load sessions · Details")}
           </Text> : <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{[hostLabel, updatedAt ? (language === "ko" ? `${updatedAt.toLocaleTimeString("ko-KR")} 갱신` : `Updated ${updatedAt.toLocaleTimeString("en-US")}`) : t("세션 조회 중…", "Loading sessions…")].filter(Boolean).join(" · ")}</Text>}
         </View>
+        {!settings && configured && coordinatorId && <Button theme={theme} label={t("코디네이터 실행기 변경", "Change coordinator provider")}
+          expanded={replaceOpen} onPress={() => { if (replaceOpen) setReplaceOpen(false); else startReplace(); }} />}
         {!settings && <Button theme={theme} label={loading ? t("조회 중…", "Refreshing…") : t("새로 고침", "Refresh")} onPress={onRefresh} disabled={loading} />}
         <Button theme={theme} label={settings ? t("보드로 돌아가기", "Back to board") : t("설정", "Settings")} onPress={() => {
           // The button stays on screen while the board scrolls, so the other view opens at its top, not mid-way.
@@ -561,7 +563,7 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
         <BoardHosts current={{ id: hostId, label: hostLabel }} settings theme={theme} open={onOpenHostSession} />
         <BoardHosts current={{ id: hostId, label: hostLabel }} settings={false} theme={theme} open={onOpenHostSession} />
       </>}
-      <OperationsPanel settings={settings} theme={theme} coordinator={operationsReady ? coordinatorId ?? null : null} configured={operationsReady && !!configured}
+      <OperationsPanel settings={settings} theme={theme} hostId={hostId} coordinator={operationsReady ? coordinatorId ?? null : null} configured={operationsReady && !!configured}
         projectMembershipKey={projectMembershipKey} scopeChanging={actions.changing} refreshBoard={onRefresh} openCoordinator={coordinatorOpens ? actions.onOpen : undefined} action={coordinatorAction} digest={digest} />
       {assignmentNotice && inFilter(assignmentNotice.projectId) && <View style={{ gap: 4, padding: 10, borderLeftWidth: 3, borderColor: c.statusWarning, backgroundColor: c.surface1 }}>
         <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("작업 배정 실패", "Assignment failed")} · {projectName(assignmentNotice.projectId)}</Text>
