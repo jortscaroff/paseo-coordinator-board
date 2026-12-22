@@ -159,7 +159,9 @@ export class WorkerAssignment {
     const initial = this.store.readDispatchScope();
     if (!initial.projects.includes(job.projectId)) throw new Error(projectRequired);
     const sessionId = creationUuid(job.requestKey, "agent");
-    const fingerprint = createHash("sha256").update(JSON.stringify({ ...job, platform: job.platform ?? "any" })).digest("hex");
+    // A wait has its own idempotency key. It does not change the worker's task.
+    const { wait, ...task } = job;
+    const fingerprint = createHash("sha256").update(JSON.stringify({ ...task, platform: job.platform ?? "any" })).digest("hex");
     const previous = initial.dispatchReceipts[sessionId];
     const retired = !previous ? initial.dispatchTombstones[sessionId] : undefined;
     const scope = () => dispatchScope(ownerScope(), coordinator);
@@ -221,6 +223,8 @@ export class WorkerAssignment {
       limit = initial.assignmentHosts[planned.location.serverId]?.limit ?? null;
     }
 
+    if (wait && receipt.remote)
+      throw new Error("배정과 함께 대기하려면 로컬 작업자를 선택하세요. / Assignment waits require a local worker.");
     try {
       const result = await withAssignmentHost(paseo, receipt.remote ? receipt.location.serverId : undefined, async sdk => {
         return dispatchWorker(sdk, job, scope, {

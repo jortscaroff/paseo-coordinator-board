@@ -95,7 +95,9 @@ export default function contribute(server: PluginServerContext) {
     const view = await reads.read(() => buildSnapshot(paseo));
     return { decisions: decisionCount(view), ledger: view.trackedDecisions.items.length };
   };
-  const operations = createOperations(prefs, operatingRoot, facts, () => invalidateCount(), openCards);
+  const prs = new ProjectPullRequests(prefs);
+  const waits = new BoardWaits(prefs, prs);
+  const operations = createOperations(prefs, operatingRoot, facts, () => invalidateCount(), openCards, waits);
   operations.register(server);
   registerSessionLinks(server, prefs);
   const decisions = new DecisionSender(prefs, notes, reader);
@@ -113,8 +115,6 @@ export default function contribute(server: PluginServerContext) {
     invalidateCount();
     return result;
   });
-  const prs = new ProjectPullRequests(prefs);
-  const waits = new BoardWaits(prefs, prs);
   const stopWaits = waits.register(server);
   server.handle(workerWatchTick, (input, { paseo }) => {
     void waits.resume(paseo).catch(() => console.warn("Could not resume Board waits."));

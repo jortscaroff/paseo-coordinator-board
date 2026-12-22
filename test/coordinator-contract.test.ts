@@ -83,7 +83,8 @@ test("every board tool is an action, and the guide repeats the tool's own descri
     expect(topic.input.type).toBe("object");
     if (tool.name === "assign_board_worker") {
       expect(topic.usage).toContain("job.taskKind");
-      expect(topic.onlyThroughBoardAction).toEqual(["job.taskKind"]);
+      expect(topic.usage).toContain("job.wait.deadline");
+      expect(topic.onlyThroughBoardAction).toEqual(["job.taskKind", "job.wait", "job.wait.deadline"]);
     } else if (tool.name === "plan_board_assignment") {
       expect(topic.usage).toContain("baseRevision");
       expect(topic.onlyThroughBoardAction).toEqual(["incremental", "incremental.baseRevision"]);

@@ -478,3 +478,44 @@ test("a resting coordinator keeps its pending observation across restart and rec
   expect(f.sent).toHaveLength(1);
   expect((await f.exec({ operation: "status", id: wait.id }, restarted)).status).toBe("sent");
 });
+
+test("a detached job releases the worker and reports a later exit exactly once after restart", async () => {
+  const f = fixture();
+  const r = await f.exec(f.arm({ kind: "workspace-job", workspaceId: "workspace" }));
+  const { existsSync, readFileSync, writeFileSync, statSync } = await import("node:fs");
+  const run = () => spawnSync("node", [r.job.runner, r.job.ticket, "--detach", "--", "node", "-e",
+    'const fs=require("node:fs"); console.log("queued"); const loop=setInterval(()=>{if(fs.existsSync("release")){clearInterval(loop);process.exit(9)}},20);setTimeout(()=>process.exit(3),6000).unref()'],
+    { cwd: f.root, timeout: 3000, encoding: "utf8" });
+  const launched=run();
+  try {
+    expect(launched.status).toBe(0);
+    expect(JSON.parse(launched.stdout)).toMatchObject({id:r.id,status:"started",log:r.job.log});
+    expect(existsSync(r.job.ticket+".result")).toBe(false);
+    expect(run().status).not.toBe(0);
+    await f.waits.resume(f.sdk);
+    expect(f.sent).toHaveLength(0);
+    f.waits.stop();
+  } finally {
+    writeFileSync(join(f.root,"release"),"");
+  }
+  const service=f.create();
+  for(let i=0;i<100 && !existsSync(r.job.ticket+".result");i++) await Bun.sleep(20);
+  await service.resume(f.sdk);
+  await service.resume(f.sdk);
+  expect(f.sent).toHaveLength(1);
+  expect(JSON.parse(f.sent[0].body.split("\n")[1])).toMatchObject({waitId:r.id,event:"job-exited",exitCode:9});
+  expect(readFileSync(r.job.log,"utf8")).toContain("queued");
+  if(process.platform!=="win32") expect(statSync(r.job.log).mode & 0o777).toBe(0o600);
+});
+
+test("a missing executable fails the detached launch and produces a failure receipt", async () => {
+  const f=fixture();
+  const r=await f.exec(f.arm({kind:"workspace-job",workspaceId:"workspace"}));
+  const launched=spawnSync("node",[r.job.runner,r.job.ticket,"--detach","--",join(f.root,"does-not-exist")],
+    {cwd:f.root,encoding:"utf8",timeout:3000});
+  expect(launched.status).toBe(1);
+  expect(launched.stdout).toBe("");
+  await f.waits.resume(f.sdk);
+  expect(f.sent).toHaveLength(1);
+  expect(f.sent[0].body).toContain("job-start-failed");
+});

@@ -176,6 +176,10 @@ Paseo에 Codex 계정별 프로필이 있다면 후보마다 사용할 계정의
 
 담당 로컬 작업자, 작업자의 백그라운드 항목, 워크스페이스 명령 또는 PR 결과를 기다릴 때는 `board_action`에서 `wait_for_board_event`를 호출하세요. 관리 프로젝트, 같은 요청에 다시 쓸 키, 앞으로 7일 이내의 UTC 기한, 대상을 지정합니다. PR은 현재 헤드 커밋을 고정하세요. 명령은 반환된 `job.cwd`에서 기존 큐 래퍼를 유지한 채 `node <job.runner> <job.ticket> -- PROGRAM ARGS`로 실행합니다. `watching`을 받으면 턴을 마치세요. 보드는 결과를 저장하고 담당 코디네이터가 입력을 받을 수 있을 때 알립니다. 백그라운드 항목이 사라졌다는 알림에는 종료 코드가 없습니다. 완료 판단에는 원래 로그, 검사 결과, 필수 산출물을 확인하세요. 대기 ID로 `status` 또는 `cancel`을 호출할 수 있습니다.
 
+새 로컬 작업자를 배정할 때 `board_action`의 `assign_board_worker`에서 `job.wait.deadline`에 7일 이내의 UTC 기한을 지정할 수 있습니다. 재시도 시 같은 요청 키와 기한을 쓰세요. `watching`이면 이미 등록됐습니다. `observed`이면 결과를 즉시 확인하세요. `conflict`이면 기존 대기 ID를 확인하고 ID가 없을 때만 새 키로 대기를 등록하세요. `unconfirmed`이면 대기 ID로 조회하고, ID가 없으면 반환된 정보로 대기 등록만 재시도하세요. 기존 작업자 영수증을 유지하세요.
+
+작업자는 `job.cwd`에서 승인된 장시간 명령을 `node <job.runner> <job.ticket> --detach -- PROGRAM ARGS`로 시작할 수 있습니다. 연결된 Git 작업 트리는 `--detach --worktree ABSOLUTE_PATH -- gradle-queue TASKS`를 사용하세요. 알림을 받은 뒤 종료 코드, 비공개 로그, 리비전과 필수 보고서를 확인하세요. 대기를 취소해도 이미 실행 중인 명령은 계속됩니다. 선택 사항인 [게이트웨이 어댑터](scripts/llmgateway/README.md)는 요청별 사용량을 로컬에 기록하고 비용 미확인과 0을 구분합니다.
+
 데몬을 재시작한 뒤 보드 화면이 닫혀 있어도 대기를 복구하려면 로컬 스케줄러에서 `node <설치된-보드>/templates/resume-waits.mjs <Paseo-CLI-절대경로> <데몬-홈-절대경로> --once`를 실행하세요. 이 명령은 로컬 대기 기록을 확인해 처리할 항목이 있을 때만 데몬에 연결합니다. `--once`를 빼면 대기가 끝날 때까지 동작합니다.
 
 ### GitHub PR과 내 결정

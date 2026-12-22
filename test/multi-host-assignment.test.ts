@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { discoverBoardSessions } from "../server/board-sessions";
 import { boardActions, boardActionTool } from "../server/board-guide";
+import { BoardWaits } from "../server/board-waits";
+import { ProjectPullRequests } from "../server/prs";
 import { ClarificationSender } from "../server/clarifications";
 import { bootstrapFileName, maxAssignmentPolicyBytes } from "../server/coordinator-bootstrap";
 import { ConversationReader } from "../server/conversation";
@@ -21,6 +23,8 @@ import type { DispatchInput } from "../shared/dispatch";
 import { sessionClarificationCard } from "../shared/clarifications";
 
 const paths: string[] = [];
+const waitServices: BoardWaits[] = [];
+afterEach(() => { for (const service of waitServices.splice(0)) service.stop(); });
 afterEach(() => { for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true }); });
 const page = <T,>(entries: T[]) => ({ entries, pageInfo: { hasMore: false, nextCursor: null } });
 const expectedRoute = { provider: "codex", model: "gpt-5.4", effort: "high" };
@@ -34,6 +38,7 @@ const unsupportedSteer = "Update the Paseo host to steer a running turn from an 
 
 type Agent = {
   id: string; workspaceId: string; title: string; status: string; pendingPermissions: { id: string; title: string; kind?: "tool" }[];
+  labels?: Record<string, string>; attentionReason?: string;
   updatedAt: string; currentModeId?: string; metadata?: Record<string, unknown>; archivedAt?: string;
 };
 type Create = { agentId: string; config: { provider: string; modeId?: string }; title: string;
@@ -52,7 +57,7 @@ function daemon(projectId: string, path: string, remoteUrl: string) {
   const sends: { id: string; text: string; options: Send }[] = [];
   const sendAttempts: Send[] = [];
   const timelines = new Map<string, TimelineItem[]>();
-  const state = { loseNextSendAck: false, permissionsOnCreate: false, disposals: 0,
+  const state = { newWorker: {} as Partial<Agent>, loseNextSendAck: false, permissionsOnCreate: false, disposals: 0,
     failLoad: false, failRef: false, workingReads: 0, mostReads: 0, readIds: [] as string[],
     pauseReads: new Map<string, Promise<void>>(), agentSteerUnsupported: false,
     rejectNextSend: undefined as ((agent: Agent) => Error) | undefined };
@@ -72,7 +77,8 @@ function daemon(projectId: string, path: string, remoteUrl: string) {
         else {
           creates.set(input.agentId, input);
           add(input.agentId, "idle", { title: input.title, metadata: input.metadata, currentModeId: input.config.modeId,
-            pendingPermissions: state.permissionsOnCreate ? [{ id: "allow-fs", kind: "tool", title: "Confirm file access" }] : [] });
+            ...(typeof input.parent === "string" && { labels: { "paseo.parent-agent-id": input.parent } }),
+            ...state.newWorker, pendingPermissions: state.permissionsOnCreate ? [{ id: "allow-fs", kind: "tool", title: "Confirm file access" }] : [] });
         }
         return { id: input.agentId, workspaceId: id };
       } } }),
@@ -160,7 +166,10 @@ function scenario() {
       return win.sdk;
     },
   } } as unknown as PluginHandlerContext["paseo"];
-  const operations = createOperations(store, join(dir, "workspaces"));
+  const clock = { now: Date.now() };
+  const waits = new BoardWaits(store, new ProjectPullRequests(store), () => clock.now);
+  waitServices.push(waits);
+  const operations = createOperations(store, join(dir, "workspaces"), undefined, undefined, undefined, waits);
   const handlers = new Map<string, (input: unknown, context: { paseo: typeof sdk }) => Promise<unknown>>();
   operations.register({
     handle: (contract: { name: string }, handler: (input: unknown, context: { paseo: typeof sdk }) => Promise<unknown>) => handlers.set(contract.name, handler),
@@ -183,8 +192,112 @@ function scenario() {
   const assign = (job: DispatchInput) => tool("assign_board_worker", { job });
   const job: DispatchInput = { projectId, workspaceId: win.workspace.id, expectedHostId: remote.serverId, expectedRoute,
     expectedModeId: modeId, title: "Check checkout", prompt: "Review the checkout.", grade: "C", requestKey: "example-worker-key", platform: "any" };
-  return { dir, sdk, store, mac, win, registration, registry, call, tool, action, plan, assign, job, finishTurn: operations.finishTurn };
+  return { dir, sdk, store, mac, win, registration, registry, call, tool, action, plan, assign, job, waits, clock, finishTurn: operations.finishTurn };
 }
+
+function watchedAssignment() {
+  const s = scenario();
+  const wait = { deadline: new Date(Date.now() + 600_000).toISOString() };
+  const job = { ...s.job, expectedHostId: local.serverId, workspaceId: s.mac.workspace.id, wait };
+  const dispatch = () => s.action("assign_board_worker", { job });
+  return { ...s, job, dispatch };
+}
+
+test("assignment waits use a stable key and deliver one sourced result after the coordinator can receive it", async () => {
+  const s = watchedAssignment();
+  s.mac.state.newWorker = { status: "running" };
+  const [first, replay] = await Promise.all([s.dispatch(), s.dispatch()]);
+  expect(replay).toEqual(first);
+  expect(s.mac.creates.size).toBe(1);
+  expect(first.wait).toMatchObject({
+    id: expect.any(String), status: "watching", deadline: s.job.wait.deadline,
+    requestKey: "assignment:" + s.job.requestKey, target: { kind: "worker", workerId: first.sessionId },
+  });
+  const owner = s.mac.agents.get(coordinator)!;
+  owner.pendingPermissions = [{ id: "permission", title: "Confirm access" }];
+  s.mac.agents.get(first.sessionId)!.status = "error";
+  await s.waits.resume(s.sdk);
+  expect(s.mac.sends).toHaveLength(0);
+  s.waits.stop();
+  const recovered = new BoardWaits(s.store, new ProjectPullRequests(s.store));
+  waitServices.push(recovered);
+  owner.pendingPermissions = [];
+  await recovered.resume(s.sdk);
+  await recovered.resume(s.sdk);
+  expect(s.mac.sends).toHaveLength(1);
+  expect(s.mac.sends[0]).toMatchObject({
+    id: coordinator, options: { sourceAgentId: "plugin:coordinator-board", messageId: first.wait.id },
+  });
+  expect(s.mac.sends[0].text).toContain("worker-error");
+});
+
+test("conflicting assignment waits identify the existing watch without retrying the worker", async () => {
+  for (const manual of [true, false]) {
+    const s = watchedAssignment();
+    s.mac.state.newWorker = { status: "running" };
+    const { wait, ...job } = s.job;
+    const first = manual ? await s.assign(job) : await s.dispatch();
+    const existing = manual ? await s.waits.execute({
+      operation: "arm", requestKey: "manual-wait", projectId, deadline: wait.deadline,
+      target: { kind: "worker", workerId: first.sessionId },
+    }, { paseo: s.sdk, agent: { id: coordinator } }) : first.wait;
+    s.job.wait.deadline = new Date(Date.parse(wait.deadline) + 1000).toISOString();
+    const receipt = await s.dispatch();
+    expect(receipt.sessionId).toBe(first.sessionId);
+    expect(receipt.wait).toMatchObject({ status: "conflict", id: existing.id, deadline: existing.deadline });
+    expect(s.mac.creates.size).toBe(1);
+  }
+});
+
+test("an assignment completed or blocked before registration reports the observation without another wake", async () => {
+  for (const event of ["worker-error", "needs-input", "worker-idle"]) {
+    const s = watchedAssignment();
+    if (event === "worker-error") s.mac.state.newWorker = { status: "error" };
+    if (event === "needs-input") s.mac.state.permissionsOnCreate = true;
+    if (event === "worker-idle") s.mac.state.newWorker = { attentionReason: "finished" };
+    const receipt = await s.dispatch();
+    expect(receipt.wait).toMatchObject({ status: "observed", result: { event } });
+    s.clock.now = Date.parse(s.job.wait.deadline) + 1;
+    expect(await s.dispatch()).toEqual(receipt);
+    await s.waits.resume(s.sdk);
+    expect(s.mac.creates.size).toBe(1);
+    expect(s.mac.sends).toHaveLength(0);
+  }
+});
+
+test("an unverified worker cannot be watched and keeps its assignment receipt for recovery", async () => {
+  const s = watchedAssignment();
+  s.mac.state.newWorker = { labels: { "paseo.parent-agent-id": "other" } };
+  const receipt = await s.dispatch();
+  expect(receipt).toMatchObject({
+    sessionId: creationUuid(s.job.requestKey, "agent"), route: expectedRoute, modeId,
+    wait: { status: "unconfirmed", requestKey: "assignment:" + s.job.requestKey, deadline: s.job.wait.deadline },
+  });
+  expect(await s.waits.resume(s.sdk)).toEqual({ active: 0 });
+  expect(receipt.wait.id).toBeUndefined();
+  s.mac.agents.get(receipt.sessionId)!.labels = { "paseo.parent-agent-id": coordinator };
+  const { status, message, ...arm } = receipt.wait;
+  const retry = await s.waits.execute(arm, { paseo: s.sdk, agent: { id: coordinator } });
+  expect(retry.status).toBe("watching");
+  expect((await s.dispatch()).wait.id).toBe(retry.id);
+  const { wait, ...legacyJob } = s.job;
+  expect((await s.assign(legacyJob)).sessionId).toBe(receipt.sessionId);
+  expect(s.mac.creates.size).toBe(1);
+  expect(s.mac.sends).toHaveLength(0);
+});
+
+test("invalid or remote assignment waits are refused before worker creation", async () => {
+  const s = watchedAssignment();
+  for (const input of [
+    { wait: { deadline: new Date(0).toISOString() } },
+    { wait: { deadline: new Date(Date.now() + 8 * 86_400_000).toISOString() } },
+    { wait: { ...s.job.wait, workerId: "another-worker" } },
+    { expectedHostId: remote.serverId, workspaceId: s.win.workspace.id },
+    { expectedHostId: undefined, workspaceId: s.win.workspace.id },
+  ]) await expect(s.action("assign_board_worker", { job: { ...s.job, ...input } })).rejects.toThrow(/deadline|workerId|local/);
+  await expect(s.assign(s.job)).rejects.toThrow();
+  expect(s.win.creates.size + s.mac.creates.size).toBe(0);
+});
 
 test("the plan reads the whole policy and invalidates dispatch after a tail-only edit", async () => {
   const s = scenario();

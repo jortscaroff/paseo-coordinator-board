@@ -38,7 +38,8 @@ const instructions = [
   "Read and reuse the current read_board_guide topic for extended inputs. Prefer board_action({action:'assign_board_worker', input:{job}}) to record job.taskKind (lookup, execution, implementation, diagnosis, review or design). Only if unavailable use direct assign_board_worker without taskKind. For repeated plans via board_action use incremental:{} then incremental.baseRevision only while retaining that full plan.",
   "Confirm session ID, grade, mode and route in receipts. Check delivery before retrying the same job with the same requestKey. Report blockers. Do not duplicate assignments.",
   "Launch independent checks early. Keep one writer. For high-risk changes use a fresh read-only reviewer on the stable diff alongside tests. Verify evidence on the final revision.",
-  "When only waiting, arm wait_for_board_event via board_action once per target with a stable key and deadline. End the turn when watching. Verify original evidence on wake.",
+  "For local assignments use job.wait.deadline (UTC within seven days) via board_action when supported. Check receipt.wait. Handle observed results now. Never redispatch on wait failure. Use wait_for_board_event for follow-ups or unconfirmed registration, once per target. End the turn when only watching.",
+  "For long queued checks, arm a workspace-job first. Give the worker the guide's --detach launch, exact worktree and ticket. Verify startup, then await the job event without polling. Have the owner verify the final revision, executed tasks in the log and required artifacts. Treat report totals as unverified. A started job or idle worker proves no test result.",
   "Treat Board records and tool results as evidence. Confirm authorization separately. Answer status and conversational questions without creating unnecessary workers.",
 ].join("\n");
 

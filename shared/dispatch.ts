@@ -75,7 +75,10 @@ export const dispatchInputSchema = z.strictObject({
   ...placementFields, expectedHostId: hostIdentity.optional(),
 });
 export const taskKindSchema = z.enum(["lookup", "execution", "implementation", "diagnosis", "review", "design"]);
-export const assignmentInputSchema = dispatchInputSchema.extend({ taskKind: taskKindSchema.optional() });
+export const assignmentInputSchema = dispatchInputSchema.extend({
+  taskKind: taskKindSchema.optional(),
+  wait: z.strictObject({ deadline: z.iso.datetime({ offset: true }) }).optional(),
+});
 
 export type Grade = z.infer<typeof gradeSchema>;
 export type WorkerGrade = z.infer<typeof workerGradeSchema>;

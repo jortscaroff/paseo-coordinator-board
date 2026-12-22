@@ -41,6 +41,10 @@ test("only coordination tools cross the gateway and Board calls round trip acros
    assert.equal(actual.input.at(-1).namespace,undefined);
    assert.equal(actual.input.at(-1).name,base[0]);
    assert(!init.body.includes("private output"));
+   const guide=actual.input.find(i=>i.role==="developer").content[0].text;
+   for(const phrase of ["job.wait.deadline","Never redispatch","workspace-job","--detach","required artifacts"]) {
+     assert(guide.includes(phrase));
+   }
    return stream([{type:"function_call",name:base[1],arguments:"작업"}]);
  });
  const res=await api.forward(route,args);

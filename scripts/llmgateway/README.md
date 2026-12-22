@@ -12,7 +12,7 @@ In Settings, use the **M** list for the board coordinator. Use **A** through **D
 
 The Board requires the Codex adapter's **Full Access** mode to be available and confirmed for this Gateway coordinator. The optional wrapper filters model tools separately. Review the permissions and the provider's data handling before selecting this route. Only install it on a host where you intend to allow this mode.
 
-Use an existing Codex provider named `llmgateway` configured for the Responses API, and enable the Board's Paseo MCP tools. Provide `LLMGATEWAY_API_KEY` through the launch environment. In the provider launcher, wrap the Codex app-server invocation and preserve its remaining arguments. From this directory, the command starts with
+Use an existing Codex provider named `llmgateway` configured for the Responses API, and enable the Board's Paseo MCP tools. Provide `LLMGATEWAY_API_KEY` through the launch environment. Keep `billing.mjs` beside the wrapper and its other local modules, even when billing is disabled. In the provider launcher, wrap the Codex app-server invocation and preserve its remaining arguments. From this directory, the command starts with
 
 ```sh
 node llmgateway-model-policy.mjs codex app-server
@@ -25,6 +25,31 @@ The coordinator receives a restricted set of Board tools, dispatch and review gu
 ## Coordinate reviews
 
 The optional [startup example](coordinator-start.example.md) contains portable review and dispatch rules. If your host already has a `coordinator-start.md` file, review the example and merge only the rules you want. Use the Board plugin data directory. A fresh replacement skips the opening message. Dispatch still uses current host instructions from the assignment plan.
+
+## Measure billed usage
+
+The adapter writes a private `paseo-usage.jsonl` under `CODEX_HOME` when that directory is configured. Set `PASEO_GATEWAY_BILLING=0` in the launcher environment before starting the adapter to disable recording. To summarize a ledger, run
+
+```sh
+node billing.mjs "$CODEX_HOME/paseo-usage.jsonl"
+```
+
+The [Gateway usage fields](https://docs.llmgateway.io/features/cost-breakdown) supply USD and cache counts. The summary groups upstream attempts by role, model and effort. It reports missing costs separately and preserves explicit zeros. Large or interrupted replies may have no usable billing record. The first tool-free summary after a restart may have an unknown role. Gaps refer to the preceding recorded response for the same session in the current process.
+
+The ledger stores timestamps, durations, the requested route, opaque session and turn labels, response status and usage. It omits message bodies, credentials and raw session IDs. Keep the ledger private and rotate it locally as needed. It covers new requests through this wrapper, including retries and compactions. Native providers have separate accounting.
+
+## Wait for queued checks
+
+For a long authorized local check, register `wait_for_board_event` with a `workspace-job` target before giving the ticket to one worker. Use the returned paths as literal arguments from `job.cwd` in the configured build environment. For example, a Gradle worker with the queue on PATH can run
+
+```sh
+node "$runner" "$ticket" --detach -- gradle-queue :app:test
+node "$runner" "$other_ticket" --detach --worktree "$linked_checkout" -- gradle-queue :app:test
+```
+
+Each invocation needs a distinct ticket. The second form checks an absolute Git worktree registered to the same repository. Keep local queue wrappers and task restrictions. Record the command and intended revision. A successful launch returns `started`, `log` and `evidence`. End the worker turn. The Board sends a sourced result to the coordinator after the command exits. A cancelled watch or elapsed deadline does not stop a running command. Inspect the original ticket before considering any retry.
+
+On receipt, the worker checks the exit, log and evidence file. Gradle evidence includes snapshots of HEAD and the working tree before and after, a command digest and declared totals from freshly modified standard JUnit XML reports. Report totals are unverified candidates. Another check could have written reports while this job waited for the queue. Match each expected task to its actual execution in the log. Check the expected modules, cases, task results and artifacts. A missing digest, changed tree, reused report or partial scan requires separate verification. The worker keeps the original full log locally. The Board removes sidecars when it retires the ticket.
 
 ## Check availability
 

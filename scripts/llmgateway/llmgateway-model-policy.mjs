@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { startLocalGateway } from "./llmgateway-deepseek-routing.mjs";
 
+import { localBilling } from "./billing.mjs";
 import { boardGateway, coordinatorRequest } from "./board-gateway.mjs";
 const blockedModels = new Set(["gpt-6.2-sol", "gpt-6.2-astra"]);
 const [command, ...args] = process.argv.slice(2);
@@ -10,7 +11,8 @@ if (!command) throw new Error("Pass the Codex executable and app-server argument
 const apiKey = process.env.LLMGATEWAY_API_KEY;
 if (!apiKey) throw new Error("Paseo could not load its LLM Gateway API key.");
 const token = randomBytes(32).toString("base64url");
-const board = boardGateway();
+const meter = localBilling();
+const board = boardGateway(meter.forward);
 const gateway = await startLocalGateway({ token, apiKey, send:board.forward });
 const gatewayOptions = [
   "-c", `model_providers.llmgateway.base_url=${JSON.stringify(gateway.baseUrl)}`,
@@ -82,4 +84,5 @@ try {
   await responses;
 } finally {
   await gateway.close();
+  await meter.flush();
 }

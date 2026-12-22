@@ -42,7 +42,7 @@ required = {
     "shared/permission-read-options.ts", "shared/permission-read-paths.ts", "shared/permission-command-effects.ts",
     "shared/work-status.ts", "shared/tasks.ts", "server/tasks.ts", "client/work-items.ts", "client/task-items.ts", "client/work-list.tsx", "client/task-editor.tsx",
     "server/assignment-plan.ts", "server/board-waits.ts", "server/board-wait-sources.ts", "server/board-wait-store.ts",
-    "server/board-job.ts", "shared/board-waits.ts", "templates/resume-waits.mjs",
+    "server/board-job.ts", "server/gradle-evidence.ts", "shared/board-waits.ts", "templates/resume-waits.mjs",
     "server/codex-accounts.ts", "shared/codex-accounts.ts", "client/codex-accounts.tsx",
     "server/coordinator-workspace.ts", "shared/coordinator-workspace.ts", "client/coordinator-workspace.tsx",
     "package.json", "LICENSE", "OVERVIEW.md", "README.md", "templates/coordinator-session.md",

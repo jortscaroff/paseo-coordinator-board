@@ -6,12 +6,13 @@ import { prepareJob, retireJob, revokeUnstartedJob } from "./board-job";
 import { coordinatorTool } from "./board-guide";
 import { OutsideWaitScope, WaitSources, type TurnEvent } from "./board-wait-sources";
 import { BoardWaitStore, pending, type Signal, type WaitRecord } from "./board-wait-store";
-import { hasSourcedMessage } from "./dispatch";
+import { creationUuid, hasSourcedMessage } from "./dispatch";
 import { canReceiveBoardInput } from "./discovery";
 import type { PreferenceStore } from "./preferences";
 import type { ProjectPullRequests } from "./prs";
 
 type Sdk = PluginHandlerContext["paseo"];
+type WaitContext = { paseo: Sdk; agent: { id: string } };
 const week = 7 * 24 * 60 * 60_000;
 async function bounded<T>(result: Promise<T>, limit = 10_000) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -29,6 +30,12 @@ async function bounded<T>(result: Promise<T>, limit = 10_000) {
 }
 const ownerError = () =>
   new Error("현재 지정된 코디네이터만 사용할 수 있습니다. / Only the current coordinator can use this wait.");
+const deadlineError = () => new Error("앞으로 7일 이내의 기한을 정하세요. / Choose a future deadline within seven days.");
+class WaitConflict extends Error {
+  constructor(message: string, readonly existing?: WaitRecord) {
+    super(message);
+  }
+}
 function notice(row: WaitRecord) {
   return [
     "[Coordinator Board · 대기 결과 / Wait observation]",
@@ -71,8 +78,11 @@ export class BoardWaits {
     input: waitInput,
     description:
       "지정한 작업을 모델 호출 없이 기다립니다. / Wait for an owned worker, background item, workspace command receipt, or pinned pull without polling the model.",
-    usage:
+    usage: [
       "arm, 고유 요청 키, 7일 이내의 기한으로 등록하고 watching이면 턴을 마치세요. status와 cancel은 반환된 id를 사용합니다. 작업 영수증은 표시된 작업 폴더에서 기존 허가 명령의 종료 코드를 기록합니다. 배경 목록에서 사라졌다는 것만으로 성공을 판단하지 마세요. / Read this action's input schema. Use arm once with a stable requestKey and an absolute UTC deadline within seven days. End the turn when watching. A sourced notification wakes the same idle coordinator. Use status or cancel with its returned id. For a registered workspace-job, run the already authorized command from job.cwd as node <job.runner> <job.ticket> -- PROGRAM ARGS. Preserve queue wrappers. A background-ended event has no exit status. For a pull, pin its current 40-character head. Required review may be the next action. Use the original worker, command or CI receipts to verify the result.",
+      "오래 걸리는 승인된 대기열 검사는 작업자가 job.cwd에서 node <job.runner> <job.ticket> --detach -- PROGRAM ARGS로 시작할 수 있습니다. 연결된 작업 트리는 --detach --worktree ABSOLUTE_LINKED_TREE -- gradle-queue TASKS를 사용하세요. 출력된 로그 경로를 보관하고 종료 후 결과물을 확인하세요. 시작 영수증은 완료를 뜻하지 않습니다.",
+      "For a long authorized queue check the worker can launch from job.cwd with node <job.runner> <job.ticket> --detach -- PROGRAM ARGS. For a linked worktree use node <job.runner> <job.ticket> --detach --worktree ABSOLUTE_LINKED_TREE -- gradle-queue TASKS. Keep the reported log path and verify artifacts on exit. A launch receipt does not confirm completion.",
+    ].join("\n"),
     execute: async (input, context) => ({ text: JSON.stringify(await this.execute(input, context)) }),
   });
 
@@ -101,9 +111,49 @@ export class BoardWaits {
     };
   }
 
-  execute(input: WaitInput, { paseo, agent }: { paseo: Sdk; agent: { id: string } }) {
+  private validDeadline(until: number) {
+    const now = this.now();
+    return until > now && until <= now + week;
+  }
+
+  prepareAssignmentWait(projectId: string, assignmentKey: string, deadline: string, context: WaitContext) {
+    const owner = context.agent.id;
+    const requestKey = "assignment:" + assignmentKey;
+    const revision = this.ownerRevision;
+    // A lost response can be retried even after the wait expired.
+    const until = Date.parse(deadline);
+    if (!this.validDeadline(until)) {
+      const workerId = creationUuid(assignmentKey, "agent");
+      const replay = this.records.all().some(row =>
+        row.owner === owner && row.projectId === projectId && row.requestKey === requestKey &&
+        row.target.kind === "worker" && row.target.workerId === workerId && Date.parse(row.deadline) === until);
+      if (!replay) throw deadlineError();
+    }
+
+    return async (workerId: string) => {
+      const arm = { operation: "arm", projectId, requestKey, deadline, target: { kind: "worker", workerId } } as const;
+      try {
+        return { requestKey, ...await this.execute(arm, context, revision) };
+      } catch (error) {
+        if (error instanceof WaitConflict) {
+          const row = error.existing;
+          return {
+            status: "conflict", message: error.message,
+            ...(row && { id: row.id, deadline: row.deadline }),
+          };
+        }
+        // Assignment has succeeded. The coordinator can retry just the wait with this exact input.
+        return {
+          ...arm, status: "unconfirmed",
+          message: "배정이 완료됐습니다. 대기 등록만 확인하세요. / Worker assigned. Check only the wait. Do not redispatch.",
+        };
+      }
+    };
+  }
+
+  execute(input: WaitInput, { paseo, agent }: WaitContext, ownerRevision = this.ownerRevision) {
     return this.serial(async () => {
-      if (this.stopped || this.prefs.read().coordinator !== agent.id) throw ownerError();
+      if (this.stopped || this.ownerRevision !== ownerRevision || this.prefs.read().coordinator !== agent.id) throw ownerError();
       this.sdk = paseo;
       if (input.operation !== "arm") {
         const row = this.records.all().find(r => r.id === input.id && r.owner === agent.id);
@@ -131,7 +181,6 @@ export class BoardWaits {
         }
         return this.view(row);
       }
-      const ownerRevision = this.ownerRevision;
       const source = { ...input, owner: agent.id };
       if (!this.allowed(source)) throw new OutsideWaitScope();
       const until = Date.parse(input.deadline);
@@ -144,12 +193,15 @@ export class BoardWaits {
           previous.deadline !== deadline ||
           JSON.stringify(previous.target) !== JSON.stringify(input.target)
         )
-          throw Error("요청 키가 다른 대기에 쓰였습니다. / This request key belongs to a different wait.");
+          throw new WaitConflict(
+            "요청 키가 다른 대기에 쓰였습니다. / This request key belongs to a different wait.",
+            previous.projectId === input.projectId && JSON.stringify(previous.target) === JSON.stringify(input.target)
+              ? previous : undefined,
+          );
         this.schedule();
         return this.view(previous);
       }
-      if (until <= this.now() || until > this.now() + week)
-        throw Error("앞으로 7일 이내의 기한을 정하세요. / Choose a future deadline within seven days.");
+      if (!this.validDeadline(until)) throw deadlineError();
       if (input.target.kind !== "workspace-job") {
         const duplicate = this.records
           .all()
@@ -160,7 +212,7 @@ export class BoardWaits {
               r.projectId === input.projectId &&
               JSON.stringify(r.target) === JSON.stringify(input.target),
           );
-        if (duplicate) throw Error("이미 같은 대상을 기다립니다. / Already watching this target: " + duplicate.id);
+        if (duplicate) throw new WaitConflict("이미 같은 대상을 기다립니다. / Already watching this target: " + duplicate.id, duplicate);
       }
       const workerId = "workerId" in input.target ? input.target.workerId : null;
       if (workerId) this.arming.add(workerId);
