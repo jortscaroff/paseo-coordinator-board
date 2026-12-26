@@ -136,13 +136,17 @@ export function createCoordinatorRequestDraftStore() {
     send.accepted = true;
     clearSent(send.scope, send.draft, send.deliveryDraftId);
   }
-  function preserveChangedPayload(scope: string | null, settings: RequestDraftSettings, placement?: string, edit?: DraftPayloadEdit) {
+  function preserveChangedPayload(scope: string | null, settings: RequestDraftSettings, placement?: string, edit?: DraftPayloadEdit): DraftPayloadEdit | "confirmed" | undefined {
     const draft = readDraft(scope, settings);
     if (!scope || !draft) return undefined;
-    if (edit?.draftId === draft.id && edit.send.scope === scope && !edit.send.accepted && !wasConfirmed(scope, edit.send.draft.id)) {
+    if (edit?.draftId === draft.id && edit.send.scope === scope) {
       if (placement === undefined || placement !== edit.send.placement) return edit;
-      // Reselecting the original text-only placement rejoins that pending request.
-      setText(scope, draft.text, settings, { kind: "matchPending", id: edit.send.draft.id });
+      // Reselecting the original text-only placement completes the same attempt.
+      if (edit.send.accepted) {
+        clearSent(scope, draft);
+        return "confirmed";
+      }
+      setText(scope, draft.text, settings, { kind: "matchPending", id: edit.send.deliveryDraftId ?? edit.send.draft.id });
       return undefined;
     }
     for (const send of sending) {

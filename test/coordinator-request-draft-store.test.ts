@@ -47,8 +47,13 @@ function fixture(initial: RequestDrafts = {}) {
       return store.readDraft(scope, settings());
     };
   }
+  function changePlacement(placement: string) {
+    const edit = store.preserveChangedPayload(scope, settings(), placement);
+    if (!edit || edit === "confirmed") throw Error("Expected a provisional draft");
+    return edit;
+  }
   return {
-    store, events, settings, edit, retryEditor, disk: () => disk.values.drafts,
+    store, events, settings, edit, retryEditor, changePlacement, disk: () => disk.values.drafts,
     loading: (): RequestDraftSettings => ({ ...actions, status: "loading" }),
     error: (): RequestDraftSettings => ({ ...actions, status: "error", error: "Storage unavailable" }),
     fail(count: number) { failures = count; },
@@ -155,8 +160,8 @@ test("reselecting the original platform and host keeps the pending request's key
   const placement = workPlacementText("linux", "Build host");
   const pending = f.store.startSend(scope, saved, { draftId: saved.id, placement });
   expect(f.store.preserveChangedPayload(scope, f.settings(), placement)).toBeUndefined();
-  const editing = f.store.preserveChangedPayload(scope, f.settings(), workPlacementText("linux"));
-  expect(editing?.draftId).not.toBe(saved.id);
+  const editing = f.changePlacement(workPlacementText("linux"));
+  expect(editing.draftId).not.toBe(saved.id);
   await f.flush();
   expect(f.store.preserveChangedPayload(scope, f.settings(), placement, editing)).toBeUndefined();
   const restored = f.store.readDraft(scope, f.settings())!;
@@ -182,6 +187,42 @@ test("an unconfirmed default-placement send retains its text when the pending pl
   await f.flush();
   expect(f.disk()[scope]).toEqual(unsent);
 });
+
+for (const saveBeforeConfirmation of [false, true]) {
+  test("finishing placement reconstruction after confirmation clears the provisional text " + (saveBeforeConfirmation ? "after saving" : "before saving"), async () => {
+    const saved = original();
+    const f = fixture({ [scope]: saved });
+    const placement = workPlacementText("mac", "Backup");
+    const send = f.store.startSend(scope, saved, { draftId: saved.id, placement });
+    const editing = f.changePlacement(workPlacementText("mac"));
+    const provisional = f.store.readDraft(scope, f.settings())!;
+    expect(provisional.id).not.toBe(saved.id);
+    if (saveBeforeConfirmation) await f.flush();
+    f.store.settleSend(send, true);
+    expect(f.store.readDraft(scope, f.settings())).toEqual(provisional);
+    if (saveBeforeConfirmation) expect(f.edit(saved.text + " ").id).toBe(provisional.id);
+    expect(f.store.preserveChangedPayload(scope, f.settings(), placement, editing)).toBe("confirmed");
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+    expect(f.edit(saved.text).id).not.toBe(saved.id);
+  });
+}
+
+for (const erase of [false, true]) {
+  test("placement reconstruction leaves the newly typed request after " + (erase ? "an erase" : "a text edit"), async () => {
+    const saved = original();
+    const f = fixture({ [scope]: saved });
+    const placement = workPlacementText("mac", "Backup");
+    const send = f.store.startSend(scope, saved, { draftId: saved.id, placement });
+    const editing = f.changePlacement(workPlacementText("mac"));
+    f.store.settleSend(send, true);
+    f.store.setText(scope, erase ? "" : saved.text + "?", f.settings());
+    const retyped = f.edit(saved.text);
+    expect(f.store.preserveChangedPayload(scope, f.settings(), placement, editing)).toBeUndefined();
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(retyped);
+  });
+}
 
 for (const existing of [false, true]) {
   test("a receipt clears its draft after saving acknowledges it, with " + (existing ? "previous text" : "empty storage"), async () => {

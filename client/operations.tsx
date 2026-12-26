@@ -54,6 +54,7 @@ type Props = {
 export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
   const coordinator = knownCoordinator ?? null;
   const { t, language, languageReady } = useBoardLanguage();
+  const sentWithoutPhotos = t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments.");
   const fetchState = useRpc(operationState),
     setup = useRpc(setupCoordinator),
     includeProvider = useRpc(setProviderInclusion),
@@ -200,12 +201,26 @@ export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoo
   }
   function protectPayload(hasPhotos: boolean, platform?: TaskPlatform, host?: string) {
     const placement = hasPhotos ? undefined : workPlacementText(platform, host?.trim());
-    payloadEdit.current = preserveChangedPayload(placement, payloadEdit.current);
-    return placement;
+    const change = preserveChangedPayload(placement, payloadEdit.current);
+    const confirmed = change === "confirmed";
+    payloadEdit.current = confirmed ? undefined : change;
+    if (confirmed) {
+      delivery.current = undefined;
+      textRetry.current = undefined;
+      requestFeedback.current = true;
+      setFeedbackArea("coordinator");
+      setError("");
+      setNotice(sentWithoutPhotos);
+      setSendAttempts(n => n + 1);
+      setPlatform(undefined);
+      setHost(undefined);
+      clearPhotos();
+    }
+    return { placement, confirmed };
   }
   function editPlacement(nextPlatform?: TaskPlatform, nextHost?: string) {
     if (nextPlatform === platform && nextHost === host) return;
-    protectPayload(photoDraft.latest.current.length > 0 || photoDraft.readPending.current, nextPlatform, nextHost);
+    if (protectPayload(photoDraft.latest.current.length > 0 || photoDraft.readPending.current, nextPlatform, nextHost).confirmed) return;
     setPlatform(nextPlatform);
     setHost(nextHost);
   }
@@ -223,7 +238,8 @@ export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoo
     const owner = requestOwner.current;
     if (owner.hostId !== hostId || owner.coordinator !== coordinator) return;
     const images = photoDraft.latest.current;
-    const placement = protectPayload(images.length > 0, platform, host);
+    const { placement, confirmed } = protectPayload(images.length > 0, platform, host);
+    if (confirmed) return;
     const draft = readDraft();
     const message = draft?.text.trim() ?? "";
     if (!message && !images.length) return;
@@ -233,6 +249,7 @@ export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoo
     });
     delivery.current = attempt;
     textRetry.current = undefined;
+    payloadEdit.current = undefined;
     const send = startSend(draft, { draftId: attempt.draftId, placement });
     const receipt = await act(
       async () => {
@@ -243,7 +260,7 @@ export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoo
       },
       images.length
         ? t(`사진 ${images.length}장과 함께 코디네이터에게 요청을 보냈습니다.`, `Sent the request to the coordinator with ${images.length} photo${images.length === 1 ? "" : "s"}.`)
-        : t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments."),
+        : sentWithoutPhotos,
       "coordinator", owner,
     );
     settleSend(send, !!receipt);
