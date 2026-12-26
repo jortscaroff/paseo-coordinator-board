@@ -12,6 +12,24 @@ export type PhotoError = "format" | "count" | "size" | "total" | "read" | "shrin
 export type PreparedPhoto = { name: string; size: number; image: WorkImage; shrunk?: ShrinkNote };
 export type PhotoShrinker = (file: File, mimeType: WorkImage["mimeType"], targetBytes: number) => Promise<ShrunkPhoto | null>;
 
+export function createPhotoRead() {
+  let pending: symbol | null = null;
+  return {
+    get current() { return pending !== null; },
+    start() {
+      if (pending !== null) return null;
+      pending = Symbol();
+      return pending;
+    },
+    finish(read: symbol) {
+      if (pending !== read) return false;
+      pending = null;
+      return true;
+    },
+    cancel() { pending = null; },
+  };
+}
+
 function photoType(file: Pick<File, "type" | "name">): WorkImage["mimeType"] | undefined {
   const suffix = file.name.split(".").pop()?.toLowerCase() ?? "";
   const type = file.type || ({ jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp" }[suffix]);

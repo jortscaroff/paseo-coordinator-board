@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { coordinatorRequestDelivery, type CoordinatorRequestInput } from "../client/coordinator-request-delivery";
+import { coordinatorRequestDelivery, updateCoordinatorRequestOwner, type CoordinatorRequestInput } from "../client/coordinator-request-delivery";
 import { textDraftRequestKey } from "../client/coordinator-request-draft";
 import { workPlacementText } from "../shared/operations";
 
@@ -7,6 +7,35 @@ const empty = { payload: "", key: "" };
 const request: CoordinatorRequestInput = {
   coordinator: "coordinator-a", text: "Task", imageIds: [], draftId: "board-original-request",
 };
+
+test("temporary loading keeps the same request owner when the coordinator returns", () => {
+  const owner = { hostId: "host-a", coordinator: "coordinator-a" };
+  const loading = updateCoordinatorRequestOwner(owner, "host-a", undefined);
+  expect(loading).toBe(owner);
+  expect(updateCoordinatorRequestOwner(loading, "host-a", "coordinator-a")).toBe(owner);
+});
+
+test("a replaced or detached coordinator invalidates the owner of a late receipt", () => {
+  const sentBy = { hostId: "host-a", coordinator: "coordinator-a" };
+  const replacement = updateCoordinatorRequestOwner(sentBy, "host-a", "coordinator-b");
+  expect(replacement).toEqual({ hostId: "host-a", coordinator: "coordinator-b" });
+  expect(replacement).not.toBe(sentBy);
+  const returned = updateCoordinatorRequestOwner(replacement, "host-a", "coordinator-a");
+  expect(returned).toEqual(sentBy);
+  expect(returned).not.toBe(sentBy);
+  const detached = updateCoordinatorRequestOwner(returned, "host-a", null);
+  expect(detached.coordinator).toBeNull();
+  expect(updateCoordinatorRequestOwner(detached, "host-a", "coordinator-a")).not.toBe(returned);
+});
+
+test("changing hosts invalidates the request owner during loading, even for a matching coordinator ID", () => {
+  const old = { hostId: "host-a", coordinator: "coordinator-a" };
+  const loading = updateCoordinatorRequestOwner(old, "host-b", undefined);
+  expect(loading).toEqual({ hostId: "host-b", coordinator: undefined });
+  const current = updateCoordinatorRequestOwner(loading, "host-b", "coordinator-a");
+  expect(current).toEqual({ hostId: "host-b", coordinator: "coordinator-a" });
+  expect(current).not.toBe(old);
+});
 
 test("whitespace-only edits retain an unconfirmed request key even if the draft id changes", () => {
   const first = coordinatorRequestDelivery(empty, request);

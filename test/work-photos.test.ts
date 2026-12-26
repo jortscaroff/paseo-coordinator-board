@@ -1,8 +1,24 @@
 import { expect, test } from "bun:test";
-import { checkPhotoSelection, clipboardPhotos, isFileDrag, readWorkPhoto } from "../client/work-photos";
+import { checkPhotoSelection, clipboardPhotos, createPhotoRead, isFileDrag, readWorkPhoto } from "../client/work-photos";
 import { MAX_WORK_IMAGE_BYTES, MAX_WORK_IMAGES, MAX_WORK_IMAGES_BYTES } from "../shared/operations";
 
 const png = {type: "image/png", name: "shot.png", size: 100};
+
+test("canceling photo preparation discards its late result and keeps a newer read pending", async () => {
+  const pending = createPhotoRead();
+  const first = pending.start()!;
+  let completeFirst!: () => void;
+  const firstResult = new Promise<void>(resolve => { completeFirst = resolve; }).then(() => pending.finish(first));
+  expect(pending.start()).toBeNull();
+  pending.cancel();
+  expect(pending.current).toBe(false);
+  const second = pending.start()!;
+  completeFirst();
+  expect(await firstResult).toBe(false);
+  expect(pending.current).toBe(true);
+  expect(pending.finish(second)).toBe(true);
+  expect(pending.current).toBe(false);
+});
 
 test("selection checks count, individual bytes and combined bytes before reading a batch", () => {
   expect(checkPhotoSelection([], Array(MAX_WORK_IMAGES).fill(png))).toBeNull();

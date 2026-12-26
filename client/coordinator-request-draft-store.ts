@@ -71,29 +71,33 @@ export function createCoordinatorRequestDraftStore() {
     const pending = snapshot.edits.get(scope);
     const stored = settings.status === "ready" ? settings.values.drafts[scope] : snapshot.cachedDrafts[scope];
     const current = requestDraftAfterEdit(stored, pending, Date.now());
-    const draft = text ? {
-      text, editedAt: Date.now(),
-      id: current?.text.trim() === text.trim() ? current.id : newWorkRequestKey(),
-    } : null;
-    const replaces = new Set(pending?.kind === "sent" ? pending.ids : pending?.replaces);
+    const replaces = new Set(pending?.kind === "remove" ? pending.ids : pending?.replaces);
     const inFlight = writing?.get(scope);
-    // Keep the original baseline: a conflict reload may reveal another writer's hidden draft.
+    // Keep the original baseline across whitespace edits and conflict reloads.
     const baseline = pending?.kind === "replace" ? undefined : current;
     for (const previous of [baseline, written.get(scope), inFlight?.kind === "replace" ? inFlight.draft : undefined]) {
       if (previous) replaces.add(previous.id);
     }
-    if (draft) replaces.delete(draft.id);
+    if (!text) {
+      // An erase only removes drafts this editor has seen or queued for saving.
+      enqueue(scope, { kind: "remove", ids: [...replaces] });
+      return;
+    }
+    const draft = {
+      text, editedAt: Date.now(),
+      id: current?.text.trim() === text.trim() ? current.id : newWorkRequestKey(),
+    };
     enqueue(scope, { kind: "replace", draft, replaces: [...replaces] });
   }
   function clearSent(scope: string | null, draft: RequestDraft | undefined) {
     if (!scope || !draft) return;
     const pending = snapshot.edits.get(scope);
-    if (pending?.kind === "replace" && pending.draft?.id !== draft.id) return;
-    const confirmed = pending?.kind === "sent" ? pending.ids : [];
-    const ids = [...new Set([...confirmed, draft.id, ...(pending?.kind === "replace" ? pending.replaces ?? [] : [])])];
-    if (pending?.kind === "sent" && ids.length === confirmed.length) return;
+    if (pending?.kind === "replace" && pending.draft.id !== draft.id) return;
+    const queued = pending?.kind === "remove" ? pending.ids : pending?.replaces ?? [];
+    const ids = [...new Set([...queued, draft.id])];
+    if (pending?.kind === "remove" && ids.length === queued.length) return;
     // Receipts clear owned IDs, never drafts ordered by wall-clock time.
-    enqueue(scope, { kind: "sent", ids });
+    enqueue(scope, { kind: "remove", ids });
   }
   function retry() {
     failedWrite = undefined;

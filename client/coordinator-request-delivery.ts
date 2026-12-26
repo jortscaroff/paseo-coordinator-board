@@ -3,10 +3,17 @@ import { workPlacementText } from "../shared/operations";
 import { newWorkRequestKey, textDraftRequestKey } from "./coordinator-request-draft";
 
 export type CoordinatorRequestDelivery = { payload: string; key: string };
+export type CoordinatorRequestOwner = { hostId: string; coordinator: string | null | undefined };
 export type CoordinatorRequestInput = {
   coordinator: string; text: string; imageIds: readonly number[];
   platform?: TaskPlatform; host?: string; draftId?: string;
 };
+
+export function updateCoordinatorRequestOwner(previous: CoordinatorRequestOwner, hostId: string, coordinator: CoordinatorRequestOwner["coordinator"]): CoordinatorRequestOwner {
+  // An unknown coordinator on the same host keeps the last owner during loading.
+  if (previous.hostId === hostId && (coordinator === undefined || previous.coordinator === coordinator)) return previous;
+  return { hostId, coordinator };
+}
 
 export function coordinatorRequestDelivery(
   previous: CoordinatorRequestDelivery,

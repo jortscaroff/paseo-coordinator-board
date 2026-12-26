@@ -28,11 +28,11 @@ test("expires a draft seven days after its last edit", () => {
 test("erasing a draft removes that entry and keeps other scopes", () => {
   const otherScope = drafts.requestDraftScope("host-a", "coordinator-b");
   const stored = { [scope]: original, [otherScope]: { text: "Another draft", editedAt, id: "board-other-request" } };
-  expect(change(stored, { kind: "replace", draft: null })).toEqual({ [otherScope]: stored[otherScope] });
+  expect(change(stored, { kind: "remove", ids: [original.id] })).toEqual({ [otherScope]: stored[otherScope] });
 });
 
 test("a confirmed send clears the sent draft without deleting newer text", () => {
-  const sent = { kind: "sent", ids: [original.id] } as const;
+  const sent = { kind: "remove", ids: [original.id] } as const;
   expect(change({ [scope]: original }, sent)).toEqual({});
   const newer = { [scope]: { text: "Another request", editedAt: editedAt + 1, id: "board-newer-request" } };
   expect(change(newer, sent, editedAt + 1)).toEqual(newer);

@@ -14,8 +14,8 @@ export const requestDraftSetting = defineSettings({
 export type RequestDraft = z.infer<typeof draftSchema>;
 export type RequestDrafts = z.infer<typeof draftsSchema>;
 export type RequestDraftEdit =
-  | { kind: "replace"; draft: RequestDraft | null; replaces?: readonly string[] }
-  | { kind: "sent"; ids: readonly string[] };
+  | { kind: "replace"; draft: RequestDraft; replaces?: readonly string[] }
+  | { kind: "remove"; ids: readonly string[] };
 
 export const requestDraftScope = (hostId: string, coordinatorId: string) => JSON.stringify([hostId, coordinatorId]);
 export const newWorkRequestKey = () => "board-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
@@ -26,7 +26,7 @@ export function textDraftRequestKey(draftId: string, placement: string) {
 export function requestDraftAfterEdit(stored: RequestDraft | undefined, edit: RequestDraftEdit | undefined, now: number) {
   const draft = edit?.kind === "replace" ? edit.draft : stored;
   if (!draft || now - draft.editedAt >= retentionMs) return undefined;
-  if (edit?.kind === "sent" && edit.ids.includes(draft.id)) return undefined;
+  if (edit?.kind === "remove" && edit.ids.includes(draft.id)) return undefined;
   return draft;
 }
 

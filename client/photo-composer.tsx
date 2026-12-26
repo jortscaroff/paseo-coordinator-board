@@ -1,12 +1,12 @@
 import { copyText } from "@getpaseo/plugin/client/ui";
-import { useRef, useState, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { Platform, Text, View } from "react-native";
 import { MAX_WORK_IMAGES, WORK_IMAGE_MIME_TYPES } from "../shared/operations";
 import { Button, type Theme } from "./controls";
 import { useBoardLanguage } from "./language";
 import { wrap } from "./route-editor";
 import { photoShrinkSupported, shrinkInBrowser, shrinkSummary } from "./photo-shrink";
-import { clipboardPhotos, isFileDrag, prepareWorkPhotos, type DraftPhoto, type PhotoError } from "./work-photos";
+import { clipboardPhotos, createPhotoRead, isFileDrag, prepareWorkPhotos, type DraftPhoto, type PhotoError, type PreparedPhoto } from "./work-photos";
 
 export function usePhotoDraft() {
   const [photos, setPhotos] = useState<DraftPhoto[]>([]);
@@ -15,7 +15,7 @@ export function usePhotoDraft() {
   const [errors, setErrors] = useState(failed.current);
   const [inputScope, setInputScope] = useState<number>();
   const [reading, setReading] = useState(false);
-  const readPending = useRef(false);
+  const [readPending] = useState(createPhotoRead);
   const sequence = useRef(0);
 
   function update(next: DraftPhoto[]) {
@@ -37,38 +37,42 @@ export function usePhotoDraft() {
   }
 
   async function add(files: File[], questionIndex?: number) {
-    if (readPending.current) return;
+    const read = readPending.start();
+    if (!read) return;
     setInputScope(questionIndex);
-    readPending.current = true;
     setReading(true);
+    let prepared: PreparedPhoto[] | PhotoError;
     try {
       const shrink = photoShrinkSupported(Platform.OS) ? shrinkInBrowser : undefined;
-      const prepared = await prepareWorkPhotos(latest.current, files, shrink);
-      if (typeof prepared === "string") {
-        setFailure(questionIndex, prepared);
-        return;
-      }
-      const batch: DraftPhoto[] = prepared.map(photo => ({ ...photo, id: ++sequence.current, questionIndex,
-        preview: `data:${photo.image.mimeType};base64,${photo.image.data}` }));
-      update([...latest.current, ...batch]);
-      setFailure(questionIndex, null);
+      prepared = await prepareWorkPhotos(latest.current, files, shrink);
     } catch {
-      setFailure(questionIndex, "read");
-    } finally {
-      readPending.current = false;
-      setReading(false);
+      prepared = "read";
     }
+    if (!readPending.finish(read)) return;
+    setReading(false);
+    if (typeof prepared === "string") {
+      setFailure(questionIndex, prepared);
+      return;
+    }
+    const batch: DraftPhoto[] = prepared.map(photo => ({ ...photo, id: ++sequence.current, questionIndex,
+      preview: `data:${photo.image.mimeType};base64,${photo.image.data}` }));
+    update([...latest.current, ...batch]);
+    setFailure(questionIndex, null);
   }
 
   function remove(id: number) {
     update(latest.current.filter(photo => photo.id !== id));
   }
 
-  function clear() {
-    update([]);
+  const clear = useCallback(() => {
+    readPending.cancel();
+    setReading(false);
+    setInputScope(undefined);
+    latest.current = [];
+    setPhotos(latest.current);
     failed.current = new Map();
     setErrors(failed.current);
-  }
+  }, [readPending]);
   return { photos, latest, errors, reading, inputScope, readPending, blocked: reading || errors.size > 0,
     blocksSubmit, add, remove, clear, dismissFailure: (scope?: number) => setFailure(scope, null) };
 }

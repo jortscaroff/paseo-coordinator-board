@@ -33,7 +33,7 @@ function fixture(initial: RequestDrafts = {}) {
   function edit(text: string, state = settings()) {
     store.setText(scope, text, state);
     const pending = store.getSnapshot().edits.get(scope);
-    if (pending?.kind !== "replace" || !pending.draft) throw Error("Expected a text draft");
+    if (pending?.kind !== "replace") throw Error("Expected a text draft");
     return pending.draft;
   }
   return {
@@ -175,6 +175,37 @@ test("a revision conflict reloads before retry and preserves the other scope", a
   expect(f.events).toEqual(["save:0", "reload", "save:1"]);
   expect(f.disk()).toEqual({ [scope]: local, [otherScope]: other });
   expect(f.store.getSnapshot().failed).toBe(false);
+});
+
+test("an erase retries without deleting an unseen replacement in the same scope", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  f.store.setText(scope, "", f.settings());
+  const replacement = { ...saved, id: "board-external-request", text: "Another unfinished request" };
+  f.externalWrite({ [scope]: replacement });
+  await f.flush();
+  await f.flush();
+  expect(f.events).toEqual(["save:0", "reload", "save:1"]);
+  expect(f.disk()[scope]).toEqual(replacement);
+  expect(f.store.getSnapshot().edits.size).toBe(0);
+});
+
+test("typing after a conflicting erase can replace the newly visible draft", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  f.store.setText(scope, "", f.settings());
+  const replacement = { ...saved, id: "board-external-request", text: "Another unfinished request" };
+  f.externalWrite({ [scope]: replacement });
+  await f.flush();
+  const visible = requestDraftAfterEdit(f.disk()[scope], f.store.getSnapshot().edits.get(scope), Date.now());
+  expect(visible).toEqual(replacement);
+
+  const sent = f.edit(replacement.text + " revised");
+  f.fail(1);
+  await f.flush();
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
 });
 
 test("a transient failure reloads before retrying a confirmed deletion", async () => {
@@ -320,6 +351,31 @@ test("whitespace edits preserve delivery identity while storing the exact text",
   f.store.clearSent(scope, first);
   await f.flush();
   expect(f.disk()[scope]).toEqual(revised);
+});
+
+for (const failedSave of [false, true]) {
+  test("erasing a whitespace edit removes its saved draft " + (failedSave ? "after a failed save" : "before saving"), async () => {
+    const saved = original();
+    const f = fixture({ [scope]: saved });
+    expect(f.edit(saved.text + " ").id).toBe(saved.id);
+    if (failedSave) {
+      f.fail(1);
+      await f.flush();
+    }
+    f.store.setText(scope, "", f.settings());
+    await f.flush();
+    expect(f.disk()[scope]).toBeUndefined();
+  });
+}
+
+test("a receipt clears the saved predecessor after a whitespace edit followed by a changed request", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  expect(f.edit(saved.text + " ").id).toBe(saved.id);
+  const sent = f.edit(saved.text + " revised");
+  f.store.clearSent(scope, sent);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
 });
 
 test("the same text after confirmation starts a new draft before deletion finishes saving", async () => {

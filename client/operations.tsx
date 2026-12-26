@@ -30,7 +30,8 @@ import { explainEmptyRoute, projectRoutingSettings } from "./route-options";
 import { DigestFeedback, type CoordinatorAction, type DigestRequest } from "./digest-request";
 import { SentRequestHistory } from "./sent-requests";
 import { WorkPlacement } from "./dispatch-hosts";
-import { coordinatorRequestDelivery } from "./coordinator-request-delivery";
+import { coordinatorRequestDelivery, updateCoordinatorRequestOwner, type CoordinatorRequestOwner } from "./coordinator-request-delivery";
+import { requestDraftScope } from "./coordinator-request-draft";
 import { useCoordinatorRequestDraft } from "./use-coordinator-request-draft";
 import type { TaskPlatform } from "../shared/host-assignment";
 
@@ -38,7 +39,7 @@ type Props = {
   theme: Theme;
   hostId: string;
   settings: boolean;
-  coordinator: string | null;
+  coordinator: CoordinatorRequestOwner["coordinator"];
   configured: boolean;
   projectMembershipKey: string | null;
   scopeChanging?: boolean;
@@ -48,7 +49,8 @@ type Props = {
   digest: DigestRequest;
 };
 
-export function OperationsPanel({ theme, hostId, settings, coordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+export function OperationsPanel({ theme, hostId, settings, coordinator: knownCoordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+  const coordinator = knownCoordinator ?? null;
   const { t, language, languageReady } = useBoardLanguage();
   const fetchState = useRpc(operationState),
     setup = useRpc(setupCoordinator),
@@ -74,6 +76,7 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
   const [platform, setPlatform] = useState<TaskPlatform>();
   const [host, setHost] = useState<string>();
   const photoDraft = usePhotoDraft();
+  const clearPhotos = photoDraft.clear;
   const hasRequest = Boolean(text.trim() || photoDraft.photos.length);
   const sendRequest = { disabled: busy || draftLoading || !configured || !hasRequest || photoDraft.blocked, onPress: () => void postWork() };
   const [inputFocused, setInputFocused] = useState(false);
@@ -81,6 +84,8 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
   const live = useRef(false),
     generation = useRef(0);
   const delivery = useRef({ payload: "", key: "" });
+  const requestOwner = useRef<CoordinatorRequestOwner>({ hostId, coordinator: knownCoordinator });
+  const requestFeedback = useRef(false);
   const fetchRef = useRef(fetchState);
   const activeSettings = useRef({ readScope, selectedProject });
   useLayoutEffect(() => {
@@ -107,6 +112,7 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
     } catch (e) {
       if (matches()) {
         setRead(previous => updateOperationsRead(previous, readScope, token, "failed"));
+        requestFeedback.current = false;
         setFeedbackArea("provider");
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -122,31 +128,43 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
   useEffect(() => {
     if (readScope) void refresh();
   }, [readScope, refresh]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const owner = updateCoordinatorRequestOwner(requestOwner.current, hostId, knownCoordinator);
+    if (owner === requestOwner.current) return;
+    requestOwner.current = owner;
     delivery.current = { payload: "", key: "" };
     setPlatform(undefined);
     setHost(undefined);
-  }, [coordinator]);
+    setInputFocused(false);
+    clearPhotos();
+    if (requestFeedback.current) {
+      requestFeedback.current = false;
+      setNotice("");
+      setError("");
+    }
+  }, [hostId, knownCoordinator, clearPhotos]);
   useEffect(() => {
     setNotice("");
     setError("");
   }, [settings, language]);
-  async function act<T>(fn: () => Promise<T>, done: string, area: typeof feedbackArea = "coordinator"): Promise<T | null> {
+  async function act<T>(fn: () => Promise<T>, done: string, area: typeof feedbackArea = "coordinator", owner?: CoordinatorRequestOwner): Promise<T | null> {
     if (pending.current) return null;
     pending.current = true;
     setBusy(true);
     setFeedbackArea(area);
+    requestFeedback.current = !!owner;
     setError("");
     setNotice("");
+    const ownsFeedback = () => !owner || requestOwner.current === owner;
     try {
       const value = await fn();
       if (live.current) {
         refreshBoard();
-        setNotice(done);
+        if (ownsFeedback()) setNotice(done);
       }
       return value;
     } catch (e) {
-      if (live.current) setError(e instanceof Error ? e.message : String(e));
+      if (live.current && ownsFeedback()) setError(e instanceof Error ? e.message : String(e));
       return null;
     } finally {
       pending.current = false;
@@ -172,7 +190,9 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
     }
   }
   async function postWork() {
-    if (!coordinator || draftLoading || pending.current || photoDraft.blocksSubmit()) return;
+    if (!coordinator || !configured || draftLoading || pending.current || photoDraft.blocksSubmit()) return;
+    const owner = requestOwner.current;
+    if (owner.hostId !== hostId || owner.coordinator !== coordinator) return;
     const images = photoDraft.latest.current;
     const message = text.trim();
     if (!message && !images.length) return;
@@ -190,14 +210,15 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
       images.length
         ? t(`사진 ${images.length}장과 함께 코디네이터에게 요청을 보냈습니다.`, `Sent the request to the coordinator with ${images.length} photo${images.length === 1 ? "" : "s"}.`)
         : t("첨부 없이 코디네이터에게 요청을 보냈습니다.", "Sent the request to the coordinator without attachments."),
+      "coordinator", owner,
     );
     if (live.current) setSendAttempts(n => n + 1);
     if (receipt) clearSent();
-    if (receipt && live.current) {
+    if (receipt && live.current && requestOwner.current === owner) {
       delivery.current = { payload: "", key: "" };
       setPlatform(undefined);
       setHost(undefined);
-      photoDraft.clear();
+      clearPhotos();
     }
   }
   if (!settings && !configured && !coordinator) return null;
@@ -335,7 +356,7 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
     </View>
     {coordinator ? <>
       <Text style={{ color, fontWeight: "600" }}>{t("코디네이터에게 맡길 일", "Request for the coordinator")}</Text>
-      <PhotoComposer theme={theme} disabled={busy} draft={photoDraft} text={text} showHint
+      <PhotoComposer key={requestDraftScope(hostId, coordinator)} theme={theme} disabled={busy} draft={photoDraft} text={text} showHint
         openSession={openCoordinator ? () => openCoordinator(coordinator) : undefined}>
         <AutoGrowInput send={sendRequest} accessibilityLabel={t("코디네이터에게 맡길 일", "Request for the coordinator")} placeholder={draftLoading ? t("저장한 초안을 불러오는 중…", "Loading saved draft…") : t("예: 초안 작성과 자료 검증을 나눠 맡겨 주세요", "Example: Assign the first draft and source checks separately.")} value={text}
           placeholderTextColor={muted} style={{ minHeight: 64,
