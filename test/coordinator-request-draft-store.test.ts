@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
+import { coordinatorRequestDelivery, editCoordinatorRequestText, type TextDraftRetry } from "../client/coordinator-request-delivery";
 import { createCoordinatorRequestDraftStore, type RequestDraftSettings } from "../client/coordinator-request-draft-store";
 import { requestDraftAfterEdit, requestDraftScope, type RequestDraft, type RequestDrafts } from "../client/coordinator-request-draft";
+import { workPlacementText } from "../shared/operations";
 
 const scope = requestDraftScope("host-a", "coordinator-a");
 const otherScope = requestDraftScope("host-b", "coordinator-b");
@@ -36,8 +38,17 @@ function fixture(initial: RequestDrafts = {}) {
     if (pending?.kind !== "replace") throw Error("Expected a text draft");
     return pending.draft;
   }
+  function retryEditor(draft: RequestDraft) {
+    let retry: TextDraftRetry | undefined = { draftId: draft.id, latestDraftId: draft.id, text: draft.text.trim() };
+    return (text: string) => {
+      const current = store.readDraft(scope, settings());
+      retry = editCoordinatorRequestText(retry, current?.id, text, (value, restoreId) =>
+        store.setText(scope, value, settings(), restoreId ? { kind: "restore", id: restoreId } : undefined));
+      return store.readDraft(scope, settings());
+    };
+  }
   return {
-    store, events, settings, edit, disk: () => disk.values.drafts,
+    store, events, settings, edit, retryEditor, disk: () => disk.values.drafts,
     loading: (): RequestDraftSettings => ({ ...actions, status: "loading" }),
     error: (): RequestDraftSettings => ({ ...actions, status: "error", error: "Storage unavailable" }),
     fail(count: number) { failures = count; },
@@ -52,6 +63,125 @@ function fixture(initial: RequestDrafts = {}) {
     flush: () => store.persist(settings()),
   };
 }
+
+function attemptFor(draft: RequestDraft, previous?: ReturnType<typeof coordinatorRequestDelivery>) {
+  return coordinatorRequestDelivery(previous, {
+    coordinator: "coordinator-a", text: draft.text, draftId: draft.id, imageIds: [], platform: "linux",
+  });
+}
+
+test("undoing an unconfirmed text edit saves the same retry key for reopening", async () => {
+  const f = fixture();
+  const sent = f.edit("Task");
+  await f.flush();
+  const delivery = attemptFor(sent);
+  const send = f.store.startSend(scope, sent, delivery);
+  f.store.settleSend(send, false);
+  const edit = f.retryEditor(sent);
+  expect(edit("Task?")?.id).not.toBe(sent.id);
+  expect(edit("Task")?.id).toBe(sent.id);
+  await f.flush();
+
+  const reopened = fixture(f.disk());
+  const restored = reopened.store.readDraft(scope, reopened.settings())!;
+  expect(attemptFor(restored).key).toBe(delivery.key);
+});
+
+test("erasing an unconfirmed draft ends undo ownership before typing the same request again", () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  const edit = f.retryEditor(saved);
+  expect(edit("")).toBeUndefined();
+  expect(edit(saved.text)?.id).not.toBe(saved.id);
+});
+
+for (const confirmBeforeUndo of [false, true]) {
+  test("another editor's undo owns its draft " + (confirmBeforeUndo ? "after confirmation" : "while the original send is in flight"), async () => {
+    const saved = original();
+    const f = fixture({ [scope]: saved });
+    const waiting = f.store.startSend(scope, saved, { draftId: saved.id });
+    const retry = f.store.startSend(scope, saved, { draftId: saved.id });
+    f.store.settleSend(retry, false);
+    const edit = f.retryEditor(saved);
+    edit(saved.text + "?");
+    if (confirmBeforeUndo) f.store.settleSend(waiting, true);
+    const unsent = edit(saved.text)!;
+    expect(unsent.id).not.toBe(saved.id);
+    await f.flush();
+    if (!confirmBeforeUndo) f.store.settleSend(waiting, true);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(unsent);
+  });
+}
+
+test("a late confirmation ends a remounted editor's retry before a new same-text request", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  const first = attemptFor(saved);
+  const waiting = f.store.startSend(scope, saved, first);
+  const retryAttempt = attemptFor(saved, first);
+  const retry = f.store.startSend(scope, saved, retryAttempt);
+  expect(first.key).toBe(retryAttempt.key);
+  f.store.settleSend(retry, false);
+  f.store.settleSend(waiting, true);
+  const stale = f.settings();
+  await f.flush();
+  expect(f.store.readDraft(scope, stale)).toBeUndefined();
+  const newDraft = f.edit(saved.text, stale);
+  const previous = f.store.wasConfirmed(scope, retryAttempt.draftId) ? undefined : retryAttempt;
+  expect(attemptFor(newDraft, previous).key).not.toBe(retryAttempt.key);
+  expect(f.store.wasConfirmed(otherScope, retryAttempt.draftId)).toBe(false);
+});
+
+for (const beforeSave of [true, false]) {
+  test("a different attachment or placement retains its text when the earlier send confirms " + (beforeSave ? "before saving" : "after saving"), async () => {
+    const saved = original();
+    const f = fixture({ [scope]: saved });
+    const waiting = f.store.startSend(scope, saved, { draftId: saved.id });
+    f.store.preserveChangedPayload(scope, f.settings());
+    const unsent = f.store.readDraft(scope, f.settings())!;
+    expect(unsent.text).toBe(saved.text);
+    expect(unsent.id).not.toBe(saved.id);
+    if (!beforeSave) await f.flush();
+    f.store.settleSend(waiting, true);
+    await f.flush();
+    expect(f.disk()[scope]).toEqual(unsent);
+  });
+}
+
+test("reselecting the original platform and host keeps the pending request's key", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  const placement = workPlacementText("linux", "Build host");
+  const pending = f.store.startSend(scope, saved, { draftId: saved.id, placement });
+  expect(f.store.preserveChangedPayload(scope, f.settings(), placement)).toBeUndefined();
+  const editing = f.store.preserveChangedPayload(scope, f.settings(), workPlacementText("linux"));
+  expect(editing?.draftId).not.toBe(saved.id);
+  await f.flush();
+  expect(f.store.preserveChangedPayload(scope, f.settings(), placement, editing)).toBeUndefined();
+  const restored = f.store.readDraft(scope, f.settings())!;
+  expect(restored.id).toBe(saved.id);
+  const request = { coordinator: "coordinator-a", text: saved.text, imageIds: [], platform: "linux", host: "Build host" } as const;
+  expect(coordinatorRequestDelivery(undefined, { ...request, draftId: restored.id }).key)
+    .toBe(coordinatorRequestDelivery(undefined, { ...request, draftId: saved.id }).key);
+  f.store.settleSend(pending, true);
+  await f.flush();
+  expect(f.disk()[scope]).toBeUndefined();
+});
+
+test("an unconfirmed default-placement send retains its text when the pending placed send confirms", async () => {
+  const saved = original();
+  const f = fixture({ [scope]: saved });
+  const placed = f.store.startSend(scope, saved, { draftId: saved.id, placement: workPlacementText("linux") });
+  f.store.preserveChangedPayload(scope, f.settings(), "");
+  const unsent = f.store.readDraft(scope, f.settings())!;
+  expect(unsent.id).not.toBe(saved.id);
+  const latest = f.store.startSend(scope, unsent, { draftId: unsent.id, placement: "" });
+  f.store.settleSend(latest, false);
+  f.store.settleSend(placed, true);
+  await f.flush();
+  expect(f.disk()[scope]).toEqual(unsent);
+});
 
 for (const existing of [false, true]) {
   test("a receipt clears its draft after saving acknowledges it, with " + (existing ? "previous text" : "empty storage"), async () => {

@@ -2,7 +2,7 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { messageKey } from "../shared/chat-question";
 
-const retentionMs = 7 * 24 * 60 * 60 * 1000;
+export const requestDraftRetentionMs = 7 * 24 * 60 * 60 * 1000;
 const draftSchema = z.object({
   text: z.string().min(1).max(24000), editedAt: z.number().int().nonnegative(), id: z.string().min(12).max(64),
 });
@@ -25,7 +25,7 @@ export function textDraftRequestKey(draftId: string, placement: string) {
 
 export function requestDraftAfterEdit(stored: RequestDraft | undefined, edit: RequestDraftEdit | undefined, now: number) {
   const draft = edit?.kind === "replace" ? edit.draft : stored;
-  if (!draft || now - draft.editedAt >= retentionMs) return undefined;
+  if (!draft || now - draft.editedAt >= requestDraftRetentionMs) return undefined;
   if (edit?.kind === "remove" && edit.ids.includes(draft.id)) return undefined;
   return draft;
 }

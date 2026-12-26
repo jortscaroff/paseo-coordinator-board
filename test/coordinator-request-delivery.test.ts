@@ -116,7 +116,7 @@ test("adding, replacing, reordering and removing images change the attempt", () 
 
 test("a new same-text draft after confirmed-send reset receives a new key", () => {
   const sent = coordinatorRequestDelivery(empty, request);
-  const next = coordinatorRequestDelivery(empty, { ...request, draftId: "board-fresh-request" });
+  const next = coordinatorRequestDelivery(undefined, { ...request, draftId: "board-fresh-request" });
   expect(next.payload).toBe(sent.payload);
   expect(next.key).not.toBe(sent.key);
 });

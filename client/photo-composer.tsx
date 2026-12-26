@@ -8,7 +8,7 @@ import { wrap } from "./route-editor";
 import { photoShrinkSupported, shrinkInBrowser, shrinkSummary } from "./photo-shrink";
 import { clipboardPhotos, createPhotoRead, isFileDrag, prepareWorkPhotos, type DraftPhoto, type PhotoError, type PreparedPhoto } from "./work-photos";
 
-export function usePhotoDraft() {
+export function usePhotoDraft(onAttachmentChange?: (hasPhotos: boolean) => void) {
   const [photos, setPhotos] = useState<DraftPhoto[]>([]);
   const latest = useRef<DraftPhoto[]>([]);
   const failed = useRef(new Map<number | undefined, PhotoError>());
@@ -39,6 +39,7 @@ export function usePhotoDraft() {
   async function add(files: File[], questionIndex?: number) {
     const read = readPending.start();
     if (!read) return;
+    if (files.length) onAttachmentChange?.(true);
     setInputScope(questionIndex);
     setReading(true);
     let prepared: PreparedPhoto[] | PhotoError;
@@ -61,7 +62,10 @@ export function usePhotoDraft() {
   }
 
   function remove(id: number) {
-    update(latest.current.filter(photo => photo.id !== id));
+    const photos = latest.current.filter(photo => photo.id !== id);
+    if (photos.length === latest.current.length) return;
+    onAttachmentChange?.(photos.length > 0);
+    update(photos);
   }
 
   const clear = useCallback(() => {
