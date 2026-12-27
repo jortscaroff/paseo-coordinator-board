@@ -199,6 +199,7 @@ export function BoardScroll({ enabled, compact, scroll, theme, children }: Props
       : menu.map(({ id, section, ko, en, digit }) => {
         const selected = current?.section === section;
         return <Pressable key={section} accessibilityRole="button" accessibilityState={{ selected }}
+          aria-current={web && selected ? "location" : undefined}
           onPress={() => jump(id)} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44,
             paddingVertical: 8, paddingHorizontal: 8, borderRadius: 7, borderLeftWidth: 3, borderLeftColor: selected ? c.accent : "transparent",
             backgroundColor: pressed ? c.surface2 : selected ? tint(theme) : c.surface0 })}>
@@ -214,7 +215,7 @@ export function BoardScroll({ enabled, compact, scroll, theme, children }: Props
   return <Context.Provider value={enabled ? nav : null}>
     <View ref={root} tabIndex={-1} style={{ flex: 1 }} onLayout={event => setWide(event.nativeEvent.layout.width >= 640)}>
       {enabled && !wide && <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: c.border }}>
-        <Pressable ref={trigger} accessibilityRole="button" accessibilityState={{ expanded: open }} style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minHeight: 44 }}
+        <Pressable ref={trigger} accessibilityRole="button" accessibilityState={{ expanded: open }} aria-expanded={open} style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minHeight: 44 }}
           onPress={() => open ? close() : setOpen(true)}>
           <SettingsIcon name="menu" color={c.foreground} />
           <Text style={{ flex: 1, color: c.foreground, fontWeight: "600" }}>{current ? t(current.ko, current.en) : t("설정", "Settings")}</Text>
