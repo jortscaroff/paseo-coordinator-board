@@ -39,7 +39,7 @@ export function FactReplyControls({ theme }: { theme: Theme }) {
     <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
       {failed ? <Button theme={theme} label={t("설정 다시 읽기", "Reload setting")} disabled={busy} onPress={() => void refresh()} />
         : <Button theme={theme} label={enabled === null ? t("설정 조회 중…", "Loading setting…") : enabled ? t("자동 답장 켜짐 · 끄기", "Automatic replies on · Turn off") : t("자동 답장 꺼짐 · 켜기", "Automatic replies off · Turn on")}
-          selected={enabled === true} disabled={busy || enabled === null} onPress={() => void refresh(!enabled)} />}
+          check selected={enabled === true} disabled={busy || enabled === null} onPress={() => void refresh(!enabled)} />}
     </View>
   </View>;
 }

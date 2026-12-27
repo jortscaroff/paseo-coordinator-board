@@ -13,14 +13,14 @@ export function ButtonLabelMeasure({ label, tabularNumbers, onLayout }: { label:
   </View>;
 }
 
-export function Button({ label, accessibilityLabel, describedBy, onPress, theme, selected = false, disabled = false, toggle = false, expanded, singleLine, tabularNumbers }: {
-  label: string; accessibilityLabel?: string; describedBy?: string; onPress: () => void; theme: Theme; selected?: boolean; disabled?: boolean; toggle?: boolean; expanded?: boolean; singleLine?: boolean; tabularNumbers?: boolean;
+export function Button({ label, accessibilityLabel, describedBy, onPress, theme, selected = false, disabled = false, toggle = false, check = false, expanded, singleLine, tabularNumbers }: {
+  label: string; accessibilityLabel?: string; describedBy?: string; onPress: () => void; theme: Theme; selected?: boolean; disabled?: boolean; toggle?: boolean; check?: boolean; expanded?: boolean; singleLine?: boolean; tabularNumbers?: boolean;
 }) {
   const c = theme.colors;
   return (
     <Pressable accessibilityRole={toggle ? "checkbox" : "button"} aria-checked={toggle ? selected : undefined} aria-expanded={expanded} aria-describedby={describedBy} accessibilityLabel={accessibilityLabel ?? label} accessibilityState={toggle ? { disabled, checked:selected } : { disabled, selected, expanded }} disabled={disabled} onPress={onPress}
       style={({ pressed }) => ({ ...buttonFrame, opacity: disabled || pressed ? 0.6 : 1, borderColor: selected ? c.accent : c.border, backgroundColor: selected ? c.accent : c.surface0 })}>
-      <Text numberOfLines={singleLine ? 1 : undefined} style={[buttonText, tabularNumbers && tabularText, { color: selected ? c.accentForeground : c.foreground }]}>{label}</Text>
+      <Text numberOfLines={singleLine ? 1 : undefined} style={[buttonText, tabularNumbers && tabularText, { color: selected ? c.accentForeground : c.foreground }]}>{check && selected ? "✓ " : ""}{label}</Text>
     </Pressable>
   );
 }

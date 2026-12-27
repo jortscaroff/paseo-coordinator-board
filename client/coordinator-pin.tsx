@@ -42,7 +42,7 @@ export function CoordinatorPinControls({ theme, coordinator }: { theme: Theme; c
   return <View style={{ gap: 8, padding: 14, borderRadius: 10, backgroundColor: c.surface1 }}>
     <Text accessibilityRole="header" style={{ color: c.foreground, fontWeight: "600", fontSize: 17 }}>{t("사이드바 고정", "Sidebar pinning")}</Text>
     <Text style={{ color: c.foregroundMuted }}>{t("새 운영 워크스페이스를 이 호스트의 사이드바에 자동으로 고정합니다. 같은 공간에서 코디네이터만 교체하면 기존 고정 상태를 따릅니다.", "Automatically pin a new coordinator workspace in this host’s sidebar. Replacing the coordinator in the same workspace preserves its pin state.")}</Text>
-    {value && <View style={{ alignItems: "flex-start" }}><Button theme={theme} selected={value.enabled} disabled={busy}
+    {value && <View style={{ alignItems: "flex-start" }}><Button theme={theme} check selected={value.enabled} disabled={busy}
       label={value.enabled ? t("자동 고정 켜짐 · 끄기", "Auto-pin on · Turn off") : t("자동 고정 꺼짐 · 켜기", "Auto-pin off · Turn on")}
       onPress={() => void refresh(() => setEnabled({ enabled: !value.enabled }))} /></View>}
     {target && <Text style={{ color: c.foreground }}>{target.title} · {target.pinned ? t("사이드바에 고정됨", "Pinned in sidebar") : t("고정 해제됨", "Unpinned")}</Text>}

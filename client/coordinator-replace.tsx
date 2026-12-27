@@ -13,11 +13,12 @@ import { explainEmptyRoute } from "./route-options";
 
 type Props = {
   theme: Theme; coordinator: string; data: Operations | null; loading: boolean; disabled?: boolean;
+  settings?: boolean; currentTitle?: string;
   reload: () => void; onReplaced: () => void; onClose?: () => void; extraAction?: (replacing: boolean) => ReactNode; footer?: ReactNode;
 };
 
 // Replace the coordinator, optionally with a model picked right here: pick, choose a model, confirm.
-export function CoordinatorReplace({ theme, coordinator, data, loading, disabled = false, reload, onReplaced, onClose, extraAction, footer }: Props) {
+export function CoordinatorReplace({ theme, coordinator, data, loading, disabled = false, settings = true, currentTitle, reload, onReplaced, onClose, extraAction, footer }: Props) {
   const { t, language, languageReady } = useBoardLanguage();
   const setup = useRpc(setupCoordinator);
   const [picking, setPicking] = useState(false);
@@ -61,27 +62,49 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
     }
   }
 
+  const nextModel = routeName(target ?? null, t);
+  const pickerAction = picking ? t("모델 목록 닫기", "Close model list") : t("모델 고르기", "Choose model");
+  const pickerLabel = loading ? t("조회 중…", "Loading…") : pickerAction + " · " + nextModel;
+  const pickerButton = <Button theme={theme} expanded={picking} disabled={blocked || !data}
+    label={settings && !loading ? pickerAction : pickerLabel} accessibilityLabel={pickerLabel}
+    onPress={() => setPicking(!picking)} />;
+  const nextCoordinator = <>
+    <View style={settings ? { gap: 6 } : { ...wrap, alignItems: "center" }}>
+      <Text style={{ color: c.foregroundMuted, fontSize: settings ? 12 : undefined }}>{t("새 코디네이터를 만들 때 쓸 모델", "Model for the next coordinator")}</Text>
+      {settings && !loading && <Text selectable style={{ color: c.foreground, fontWeight: "600" }}>{nextModel}</Text>}
+      {settings ? <View style={wrap}>{pickerButton}</View> : pickerButton}
+    </View>
+    {!loading && target && <Text style={{ color: c.foregroundMuted }}>{mode ? t(`도구 권한 · ${mode.label}`, `Tool permissions · ${mode.label}`)
+      : t("권한 모드를 확인할 수 없습니다. 설정에서 실행기·모델을 새로 고쳐 주세요.", "Permission mode unavailable. Refresh providers and models in Settings.")}</Text>}
+    {!loading && data && !target && <Text style={{ color: c.foregroundMuted }}>{explainEmptyRoute(data, "M", t)}</Text>}
+  </>;
+  const stepMarker = { position: "absolute" as const, left: -17, top: 4, width: 8, height: 8, borderRadius: 4, borderWidth: 1, borderColor: c.accent };
+
   return <View style={{ gap: 10, backgroundColor: c.surface1, padding: 14, borderRadius: 10 }}>
     <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
       <Text accessibilityRole="header" style={{ color: c.foreground, fontWeight: "600", fontSize: 17 }}>{t("운영 세션 교체", "Replace coordinator")}</Text>
       {onClose && <Button theme={theme} label={t("닫기", "Close")} onPress={onClose} />}
     </View>
-    <View style={{ ...wrap, alignItems: "center" }}>
-      <Text style={{ color: c.foregroundMuted }}>{t("새 코디네이터를 만들 때 쓸 모델", "Model for the next coordinator")}</Text>
-      <Button theme={theme} expanded={picking} disabled={blocked || !data}
-        label={loading ? t("조회 중…", "Loading…") : (picking ? t("모델 목록 닫기", "Close model list") : t("모델 고르기", "Choose model")) + " · " + routeName(target ?? null, t)}
-        onPress={() => setPicking(!picking)} />
-    </View>
-    {!loading && target && <Text style={{ color: c.foregroundMuted }}>{mode ? t(`도구 권한 · ${mode.label}`, `Tool permissions · ${mode.label}`)
-      : t("권한 모드를 확인할 수 없습니다. 설정에서 실행기·모델을 새로 고쳐 주세요.", "Permission mode unavailable. Refresh providers and models in Settings.")}</Text>}
-    {!loading && data && !target && <Text style={{ color: c.foregroundMuted }}>{explainEmptyRoute(data, "M", t)}</Text>}
+    {settings ? <View style={{ gap: 12, marginLeft: 4, paddingLeft: 12, borderLeftWidth: 1, borderLeftColor: c.border }}>
+      <View style={{ gap: 4 }}>
+        <View pointerEvents="none" style={{ ...stepMarker, backgroundColor: c.accent }} />
+        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("현재 코디네이터", "Current coordinator")}</Text>
+        <Text selectable style={{ color: c.foreground, fontWeight: "600" }}>
+          {currentTitle?.trim() || t(`세션 ${coordinator}`, `Session ${coordinator}`)}
+        </Text>
+      </View>
+      <View style={{ gap: 6 }}>
+        <View pointerEvents="none" style={{ ...stepMarker, backgroundColor: c.surface1 }} />
+        {nextCoordinator}
+      </View>
+    </View> : nextCoordinator}
     {picking && data && <ModelPicker data={data} grade="M" theme={theme} selected={choice} disabled={blocked}
       onPick={route => { setPicked(route); setPicking(false); setConfirm(true); setError(""); setNotice(""); }} />}
     {choice && data && routeEfforts(data, choice).length > 1 && <View style={{ gap: 6 }}>
       <Text style={{ color: c.foreground }}>{t("추론 강도", "Reasoning effort")}</Text>
       <View style={wrap}>
         {routeEfforts(data, choice).map(effort => <Button theme={theme} key={effort ?? "default"} disabled={blocked}
-          label={effort ?? t("실행기 기본 강도", "Provider default")} selected={effort === choice.effort}
+          label={effort ?? t("실행기 기본 강도", "Provider default")} selected={effort === choice.effort} check={settings}
           onPress={() => setPicked({ ...choice, effort })} />)}
       </View>
     </View>}
@@ -111,7 +134,7 @@ export function CoordinatorReplace({ theme, coordinator, data, loading, disabled
 }
 
 // The same box outside Settings, where the providers and models have not been loaded yet.
-export function CoordinatorReplaceLoader(props: Omit<Props, "data" | "loading" | "reload">) {
+export function CoordinatorReplaceLoader(props: Omit<Props, "data" | "loading" | "reload" | "settings">) {
   const fetchState = useRpc(operationState);
   const latest = useRef(fetchState);
   latest.current = fetchState;
@@ -134,7 +157,7 @@ export function CoordinatorReplaceLoader(props: Omit<Props, "data" | "loading" |
   }, []);
   useEffect(() => { void load(); return () => { generation.current++; }; }, [load]);
   return <View style={{ gap: 6 }}>
-    <CoordinatorReplace {...props} data={data} loading={loading} reload={() => void load()} />
+    <CoordinatorReplace {...props} settings={false} data={data} loading={loading} reload={() => void load()} />
     {failed && <View style={{ ...wrap, alignItems: "center" }}>
       <Text accessibilityLiveRegion="polite" style={{ color: props.theme.colors.statusDanger }}>{t("실행기와 모델을 읽지 못했습니다.", "Could not load providers and models.")}</Text>
       <Button theme={props.theme} label={t("다시 조회", "Retry")} onPress={() => void load()} />

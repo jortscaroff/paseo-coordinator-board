@@ -64,9 +64,9 @@ export function ParallelWaitSetting({theme,onSaved}:{theme:Theme;onSaved:()=>voi
     if (ok) onSaved(); else await settings.reload();
   }
   return <View style={{gap:6}}>
-    <Text accessibilityRole="header" style={{color:theme.colors.foreground,fontWeight:"600"}}>{t("병렬 세션 버튼을 표시할 대기 시간","Wait before offering a parallel session")}</Text>
+    <Text accessibilityRole="header" style={{color:theme.colors.foreground,fontWeight:"600",fontSize:15}}>{t("병렬 세션 제안까지 대기 시간","Offer a parallel session after")}</Text>
     <View style={{flexDirection:"row",flexWrap:"wrap",gap:6}}>{[5,10,20,30].map(n=>
-      <Button key={n} theme={theme} label={t(`${n}분`,`${n} min`)} selected={settings.status==="ready" && settings.values.minutes===n}
+      <Button key={n} theme={theme} label={t(`${n}분`,`${n} min`)} check selected={settings.status==="ready" && settings.values.minutes===n}
         disabled={settings.status!=="ready" || settings.saving} onPress={()=>void save(n)} />)}</View>
     {failed && <Text accessibilityLiveRegion="polite" style={{color:theme.colors.statusWarning}}>{t("설정을 다시 확인해 주세요.","Check the setting and try again.")}</Text>}
   </View>;

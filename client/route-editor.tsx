@@ -75,10 +75,7 @@ export function RouteEditor({ data, projectId, theme, busy, save }: Props) {
   };
 
   return <View style={{ gap: 10 }} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
-    <Text style={{ fontSize: 12, color: c.foregroundMuted }}>{projectId
-      ? t("적용 범위 · 이 프로젝트", "Applies to · This project")
-      : t("적용 범위 · 보드 기본", "Applies to · Board default")}</Text>
-    <View role={compact ? undefined : "table"} style={{ gap: compact ? 8 : 0, borderWidth: compact ? 0 : 1, borderColor: c.border, borderRadius: 8, overflow: "hidden" }}>
+    <View role={compact ? undefined : "table"} style={compact ? undefined : { borderWidth: 1, borderColor: c.border, borderRadius: 8, overflow: "hidden" }}>
       {!compact && <View role="row" style={{ flexDirection: "row", gap: 10, paddingHorizontal: 10, paddingVertical: 7, backgroundColor: c.surface0 }}>
         {[[t("등급", "Grade"), columns.grade], [t("쓰는 일", "Used for"), columns.purpose], [t("지금 쓰는 모델", "Model in use"), columns.model],
           [t("정한 방식", "Decided by"), columns.mode], [t("예비", "Fallbacks"), columns.fallbacks]].map(([title, style]) =>
@@ -118,22 +115,30 @@ function GradeRow({ row, data, theme, compact, busy, open, adding, edit, usageRo
   const list = row.candidates.map(candidate => candidate.route);
   const inherited = projectScope && !canReset;
   const mode = inherited ? t("보드 기본값", "Board default") : modeLabel(row.mode, t);
-  const model = <Text selectable style={{ color: row.active ? c.foreground : c.statusWarning, fontWeight: "600" }}>{routeLabel(row.active, t)}</Text>;
-  const toggle = <Button theme={theme} expanded={open} label={open ? t("닫기", "Close") : t("바꾸기", "Change")}
-    accessibilityLabel={row.label + " · " + (open ? t("닫기", "Close") : t("바꾸기", "Change"))} onPress={onToggle} />;
+  const model = <Text selectable style={{ color: row.active ? c.foreground : c.statusWarning, fontWeight: "600" }}>
+    {compact && row.active ? row.active.model : routeLabel(row.active, t)}
+  </Text>;
+  const toggleLabel = open ? t("닫기", "Close") : compact ? t("바꾸기", "Edit") : t("바꾸기", "Change");
+  const toggle = <Button theme={theme} expanded={open} label={toggleLabel}
+    accessibilityLabel={row.label + " · " + toggleLabel} onPress={onToggle} />;
   const fallbacks = t(`예비 ${row.fallbacks}`, `${row.fallbacks} fallback${row.fallbacks === 1 ? "" : "s"}`);
   return <View role={compact ? undefined : "row"} style={compact
-    ? { gap: 6, padding: 10, borderWidth: 1, borderColor: c.border, borderRadius: 8, backgroundColor: c.surface0 }
+    ? { gap: 6, paddingVertical: 9, borderTopWidth: 1, borderTopColor: c.border }
     : { gap: 6, paddingHorizontal: 10, paddingVertical: 8, borderTopWidth: 1, borderTopColor: c.border }}>
-    {compact ? <>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text accessibilityRole="header" style={{ color: c.foreground, fontWeight: "700" }}>{row.label}</Text>
-        {toggle}
+    {compact ? <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 9 }}>
+      <View style={{ width: 32, minHeight: 30, alignItems: "center", justifyContent: "center", borderRadius: 5, backgroundColor: c.surface2 }}>
+        <Text accessibilityRole="header" accessibilityLabel={row.label} style={{ color: c.foreground, fontWeight: "700" }}>{row.grade}</Text>
       </View>
-      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{row.purpose}</Text>
-      {model}
-      <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{mode} · {fallbacks}</Text>
-    </> : <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        {model}
+        {row.active && <Text selectable style={{ color: c.foregroundMuted, fontSize: 12 }}>
+          {row.active.provider} · {row.active.effort ?? t("기본 강도", "default effort")}
+        </Text>}
+        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{row.purpose}</Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{mode} · {fallbacks}</Text>
+      </View>
+      {toggle}
+    </View> : <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
       <Text style={{ ...columns.grade, color: c.foreground, fontWeight: "700" }}>{row.label}</Text>
       <Text style={{ ...columns.purpose, color: c.foregroundMuted, fontSize: 12 }}>{row.purpose}</Text>
       <View style={columns.model}>{model}</View>
@@ -165,6 +170,7 @@ function GradeRow({ row, data, theme, compact, busy, open, adding, edit, usageRo
         </Text>
         {candidate.efforts.length > 1 && <View accessibilityLabel={t("추론 강도", "Reasoning effort")} style={{ ...wrap, alignItems: "center" }}>
           {candidate.efforts.map(effort => <Button key={effort ?? "default"} theme={theme} disabled={locked} selected={effort === candidate.route.effort}
+            check
             label={effort ?? t("기본 강도", "Default effort")}
             accessibilityLabel={candidate.route.model + " · " + t("추론 강도", "Reasoning effort") + " · " + (effort ?? t("실행기 기본", "Provider default"))}
             onPress={() => onChange(setEffort(list, index, effort))} />)}
@@ -213,7 +219,7 @@ function AddCandidate({ data, grade, list, theme, locked, onAdd }: {
       <Text selectable style={{ color: c.foreground }}>{t("고른 모델", "Picked model")} · {picked.provider} / {picked.model}</Text>
       {efforts.length > 1 && <View style={{ ...wrap, alignItems: "center" }}>
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("추론 강도", "Reasoning effort")}</Text>
-        {efforts.map(effort => <Button key={effort ?? "default"} theme={theme} disabled={locked} selected={effort === picked.effort}
+        {efforts.map(effort => <Button key={effort ?? "default"} theme={theme} disabled={locked} selected={effort === picked.effort} check
           label={effort ?? t("기본 강도", "Default effort")} onPress={() => setPicked({ ...picked, effort })} />)}
       </View>}
       {full && <Text style={{ color: c.statusWarning, fontSize: 12 }}>{t("후보는 12개까지 둘 수 있습니다. 먼저 하나를 빼 주세요.", "A grade holds up to 12 candidates. Remove one first.")}</Text>}

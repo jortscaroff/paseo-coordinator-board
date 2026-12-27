@@ -1,3 +1,4 @@
+import { BoardScroll, Setting } from "./settings-navigator";
 import { ParallelWaitSetting, QueuedAnswer } from "./queued-answer";
 import type { BoardReadiness } from "../shared/readiness";
 import { historySessionLinks, type HistoryLinks } from "./history-sessions";
@@ -507,21 +508,21 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
       {!settings && configured && <ProjectFilterBar theme={theme} groups={filterGroups} selected={filters} total={total}
         clear={() => setChosenProjects([])} toggle={group => setChosenProjects(previous => toggleProjectFilter(filterGroups, previous, group))} />}
     </View>
-    <ScrollView ref={scroll} style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ gap: 20, padding: layout.compact ? 12 : 22, paddingTop: layout.compact ? 12 : 18 }}>
+    <BoardScroll enabled={settings} theme={theme} compact={layout.compact} scroll={scroll}>
       {configured && <ReachExplanation banner reach={reach} theme={theme} onReplace={startReplace} />}
       {configured && <StaleCoordinatorTools tools={snapshot?.coordinatorTools} theme={theme} onReplace={startReplace} onOpen={openCoordinator} />}
       {replaceOpen && !settings && configured && coordinatorId && <CoordinatorReplaceLoader theme={theme} coordinator={coordinatorId} disabled={busy}
         onReplaced={onRefresh} onClose={() => setReplaceOpen(false)} />}
-      {settings && <BoardLanguageSetting theme={theme} />}
-      {settings && configured && <ParallelWaitSetting theme={theme} onSaved={onRefresh} />}
+      {settings && <Setting id="language"><BoardLanguageSetting theme={theme} /></Setting>}
+      {settings && configured && <Setting id="parallel"><ParallelWaitSetting theme={theme} onSaved={onRefresh} /></Setting>}
       {!settings && snapshot?.queuedConversations?.filter(q=>inFilter(q.projectId)).map(q=><View key={q.messageId} style={{gap:5}}>
         <Text style={{color:c.foreground,fontWeight:"600"}}>{q.title}</Text>
         <QueuedAnswer card={{kind:"session",projectId:q.projectId,sessionId:q.sessionId,version:q.version}}
           queue={q} theme={theme} onRefresh={onRefresh} />
       </View>)}
-      {settings && configured && <ReviewWaitSetting theme={theme} onSaved={onRefresh} />}
+      {settings && configured && <Setting id="review"><ReviewWaitSetting theme={theme} onSaved={onRefresh} /></Setting>}
       {!!error && settings && <Button theme={theme} label={t("세션 다시 조회", "Retry session lookup")} disabled={loading} onPress={onRefresh} />}
-      {snapshot && onProject && (pickingProjects || settings) && <View style={{ gap: 7 }}>
+      {snapshot && onProject && (pickingProjects || settings) && <Setting id="manage"><View style={{ gap: 7 }}>
         {!pickingProjects
           ? <Button theme={theme} label={manage ? t("프로젝트 관리 닫기", "Close project selection") : t("보드에서 관리할 프로젝트 선택", "Choose projects to manage")} onPress={() => setManage(!manage)} />
           : <Text accessibilityRole="header" style={{ color: c.foreground, fontSize: 17, fontWeight: "600" }}>{t("다이제스트에서 관리할 프로젝트 선택", "Select projects for your digest")}</Text>}
@@ -532,7 +533,7 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
             const label = p.missing
               ? `${title} · ${t("Paseo에서 사라짐 · 목록에서 빼기", "Missing from Paseo · Remove from list")}`
               : `${p.selected ? t("관리에서 제외", "Remove") : t("추가", "Add")} · ${title}${p.temporary ? " · " + t("임시 폴더", "Temporary folder") : ""}`;
-            return <Button key={p.id} theme={theme} selected={p.selected} disabled={actions.changing}
+            return <Button key={p.id} theme={theme} selected={p.selected} check={settings} disabled={actions.changing}
               label={label} onPress={() => onProject(p.id, !p.selected)} />;
           })}
           {snapshot.projects.filter(p => p.operating).map(p => {
@@ -546,22 +547,22 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
             </Text>;
           })}
         </>}
-      </View>}
-      {settings && snapshot && configured && <SessionLinks projects={activeProjects} theme={theme} onChange={onRefresh} />}
-      {settings && pullRequests && !!configured && <PullRequestSettings view={pullRequests} names={names} theme={theme} refresh={onRefresh} />}
+      </View></Setting>}
+      {settings && snapshot && configured && <Setting id="links"><SessionLinks projects={activeProjects} theme={theme} onChange={onRefresh} /></Setting>}
+      {settings && pullRequests && !!configured && <Setting id="repositories"><PullRequestSettings view={pullRequests} names={names} theme={theme} refresh={onRefresh} /></Setting>}
       {settings && configured && onImportOpenPulls && tasksView && (
-        <TaskImportSetting
+        <Setting id="import"><TaskImportSetting
           candidates={importCandidates}
           disabled={Boolean(tasksView.fileError)}
           theme={theme}
           onImport={onImportOpenPulls}
-        />
+        /></Setting>
       )}
       {settings && hostId && <>
-        <BoardHosts current={{ id: hostId, label: hostLabel }} settings theme={theme} open={onOpenHostSession} />
-        <BoardHosts current={{ id: hostId, label: hostLabel }} settings={false} theme={theme} open={onOpenHostSession} />
+        <Setting id="hosts"><BoardHosts current={{ id: hostId, label: hostLabel }} settings theme={theme} open={onOpenHostSession} /></Setting>
+        <Setting id="sessions"><BoardHosts current={{ id: hostId, label: hostLabel }} settings={false} theme={theme} open={onOpenHostSession} /></Setting>
       </>}
-      <OperationsPanel settings={settings} theme={theme} coordinator={operationsReady ? coordinatorId ?? null : null} configured={operationsReady && !!configured}
+      <OperationsPanel settings={settings} currentTitle={snapshot?.sessions.find(s => s.id === coordinatorId)?.title} theme={theme} coordinator={operationsReady ? coordinatorId ?? null : null} configured={operationsReady && !!configured}
         projectMembershipKey={projectMembershipKey} scopeChanging={actions.changing} refreshBoard={onRefresh} openCoordinator={coordinatorOpens ? actions.onOpen : undefined} action={coordinatorAction} digest={digest} />
       {assignmentNotice && inFilter(assignmentNotice.projectId) && <View style={{ gap: 4, padding: 10, borderLeftWidth: 3, borderColor: c.statusWarning, backgroundColor: c.surface1 }}>
         <Text style={{ color: c.foreground, fontWeight: "600" }}>{t("작업 배정 실패", "Assignment failed")} · {projectName(assignmentNotice.projectId)}</Text>
@@ -570,7 +571,7 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
             t(...assignmentFailures[assignmentNotice.failure])].filter(Boolean).join(" · ")}
         </Text>
       </View>}
-      {settings && snapshot && actions.onCoordinator && <View style={{ gap: 8 }}>
+      {settings && snapshot && actions.onCoordinator && <Setting id="assign"><View style={{ gap: 8 }}>
         <Button theme={theme} label={pickSession ? t("기존 세션 목록 닫기", "Close session list") : t("기존 세션에서 코디네이터 지정", "Choose an existing coordinator session")} onPress={() => setPickSession(!pickSession)} />
         {pickSession && <>
           {snapshot.coordinator && <Button theme={theme} disabled={actions.changing} label={t("현재 코디네이터 지정 해제", "Clear current coordinator")} onPress={() => actions.onCoordinator?.(null)} />}
@@ -578,7 +579,7 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
             label={`${s.projectTitle} · ${s.title} · ${t("지정", "Assign")}`} onPress={() => actions.onCoordinator?.(s.id)} />)}
           {!snapshot.sessions.length && <Text style={{ color: c.foregroundMuted }}>{t("관리할 프로젝트를 선택하면 지정할 수 있는 세션이 표시됩니다.", "Select a project to see its available sessions.")}</Text>}
         </>}
-      </View>}
+      </View></Setting>}
       {!settings && !snapshot && !error && !!readiness?.decisionTitles?.length && <View style={{ gap: 6 }}>
         <Text accessibilityRole="header" style={{ color: c.foreground, fontSize: 17, fontWeight: "700" }}>{t("내 결정", "My decisions")}</Text>
         {readiness.decisionTitles.map((title, index) => <Text key={index} numberOfLines={2} style={{ color: c.foreground }}>{title}</Text>)}
@@ -649,7 +650,7 @@ export function BoardView({ snapshot, readiness, tasksView, onSaveTask, onImport
         {visibleProjects.map((p) => <Project historyLinks={historyLinks} openRemote={onOpenHostSession} projectId={p.id} followups={followups.filter(item=>item.entry.projectId===p.id)} now={now} records={deciding.filter(r => r.projectId === p.id)} waiting={records.filter(r => r.projectId === p.id && unlisted(r))} renderWaiting={renderWaitingMerge} renderRecord={renderRecord} decisions={byProject.get(p.id) ?? 0} sessionHostLabel={hostLabel} renderPull={renderPull} recordLinks={recordLinks} requests={kanbanPrs.filter(pr => pr.projectIds.includes(p.id))} key={p.id} title={p.title} cards={p.cards} compact={layout.compact} theme={theme} taskForSession={taskForSession} onCreateTaskFromSession={canWriteTasks ? createTaskFromSession : undefined} onEditTask={canWriteTasks ? task => setTaskModal({ mode: "edit", key: task.key }) : undefined} {...actions} />)}
         <RemoteRunning groups={visiblePeers} projects={activeProjects} open={onOpenHostSession} theme={theme} />
       </SessionProgress>}
-    </ScrollView>
+    </BoardScroll>
     {taskModal && onSaveTask && snapshot && (taskModal.mode === "create" || editingTask) && (
       <TaskEditor
         key={taskModal.mode === "edit" ? taskModal.key : "new-task"}

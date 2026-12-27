@@ -18,6 +18,7 @@ required = {
     "paseo-plugin.json", "index.client.tsx", "index.server.ts", "shared/contract.ts",
     "server/preferences.ts", "server/conversation.ts", "server/coordinator.ts",
     "server/notes.ts", "server/discovery.ts", "server/reporting.ts", "client/board.tsx",
+    "client/settings-navigation.ts", "client/settings-navigator.tsx", "client/settings-icon.tsx",
     "shared/dispatch.ts", "shared/operations.ts", "server/dispatch.ts", "server/operations.ts", "server/lifecycle.ts",
     "server/digest.ts", "client/coordinator-pin.tsx", "client/operations.tsx", "client/photo-composer.tsx", "client/work-photos.ts", "client/route-editor.tsx", "client/providers.tsx",
     "client/hosts.tsx", "shared/hosts.ts", "client/route-options.ts",

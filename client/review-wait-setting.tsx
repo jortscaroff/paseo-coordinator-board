@@ -22,14 +22,14 @@ export function ReviewWaitSetting({ theme, onSaved }: { theme: Theme; onSaved: (
     }
   };
   return <View style={{ gap: 8 }}>
-    <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 17, fontWeight: "600" }}>{t("코디네이터 미처리 표시", "Not handled by coordinator")}</Text>
+    <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>{t("미처리 검토 표시 기준 시간", "Flag unattended reviews after")}</Text>
     <Text style={{ color: theme.colors.foregroundMuted }}>
       {t("확인 대기 세션이 이 시간 넘게 쉬고, 원장 카드도 코디네이터의 메시지나 판단도 없으면 카드에 표시합니다. 코디네이터가 없으면 표시하지 않습니다.",
         "Flags a session in Awaiting review that has rested longer than this with no ledger card and no message or assessment from the coordinator. Without a coordinator, nothing is flagged.")}
     </Text>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
       {(choices.includes(current as typeof choices[number]) ? choices : [...choices, current].sort((a, b) => a - b)).map(hours =>
-        <Button theme={theme} key={hours} label={t(`${hours}시간`, `${hours} h`)} selected={hours === current}
+        <Button theme={theme} key={hours} label={t(`${hours}시간`, `${hours} h`)} check selected={hours === current}
           disabled={state.status !== "ready" || state.saving} onPress={() => void save(hours)} />)}
     </View>
     {(conflict || state.saveError || state.status === "error" || state.status === "invalid") && <View style={{ gap: 6 }}>

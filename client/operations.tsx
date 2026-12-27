@@ -1,3 +1,4 @@
+import { ScopeLink, Setting } from "./settings-navigator";
 import { useRpc } from "@getpaseo/plugin/client";
 import { AutoGrowInput } from "./auto-grow-input";
 import { SendButton } from "./send-input";
@@ -35,6 +36,7 @@ import type { TaskPlatform } from "../shared/host-assignment";
 type Props = {
   theme: Theme;
   settings: boolean;
+  currentTitle?: string;
   coordinator: string | null;
   configured: boolean;
   projectMembershipKey: string | null;
@@ -45,7 +47,7 @@ type Props = {
   digest: DigestRequest;
 };
 
-export function OperationsPanel({ theme, settings, coordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
+export function OperationsPanel({ theme, settings, currentTitle, coordinator, configured, projectMembershipKey, scopeChanging, refreshBoard, openCoordinator, action: { pending, busy, setBusy }, digest }: Props) {
   const { t, language, languageReady } = useBoardLanguage();
   const fetchState = useRpc(operationState),
     setup = useRpc(setupCoordinator),
@@ -234,18 +236,19 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
   function settingsAreCurrent() {
     return !!routingSettings && !settingsDisabled && canEditOperations(read, projectId, activeSettings.current, generation.current);
   }
-  if (settings) return <View style={{ gap: 14 }}>
-    <FactReplyControls theme={theme} />
-    <MergeJudgmentControls theme={theme} />
-    <CoordinatorPinControls theme={theme} coordinator={coordinator} />
-    {data && (projects.length > 0 || projectUnavailable || data.routingProjectsUnavailable) && <View style={section}>
+  const hasScope = data && (projects.length > 0 || projectUnavailable || data.routingProjectsUnavailable);
+  if (settings) return <>
+    <Setting id="replies"><FactReplyControls theme={theme} /></Setting>
+    <Setting id="merge"><MergeJudgmentControls theme={theme} /></Setting>
+    <Setting id="pin"><CoordinatorPinControls theme={theme} coordinator={coordinator} /></Setting>
+    {hasScope && <Setting id="scope"><View style={section}>
       <Text accessibilityRole="header" style={heading}>{t("배정 설정 범위", "Routing scope")}</Text>
       <View style={wrap}>
-        <Button theme={theme} label={t("보드 기본값", "Board defaults")} selected={!projectId} disabled={settingsDisabled || data.routingProjectsUnavailable} onPress={() => setProject(null)} />
+        <Button theme={theme} label={t("보드 기본값", "Board defaults")} check selected={!projectId} disabled={settingsDisabled || data.routingProjectsUnavailable} onPress={() => setProject(null)} />
         {projects.map(p => (
           <Button key={p.id} theme={theme}
             label={projectNames.get(p.id) ?? p.title}
-            selected={projectId === p.id} disabled={settingsDisabled} onPress={() => setProject(p.id)} />
+            check selected={projectId === p.id} disabled={settingsDisabled} onPress={() => setProject(p.id)} />
         ))}
       </View>
       {data.routingProjectsUnavailable && <Text accessibilityLiveRegion="polite" style={{ color: muted }}>{t(
@@ -256,8 +259,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
         "이 프로젝트의 배정 설정을 사용할 수 없습니다. 다른 배정 범위를 선택해 주세요.",
         "Routing settings for this project are unavailable. Choose a routing scope.",
       )}</Text>}
-    </View>}
-    <View style={section}>
+    </View></Setting>}
+    <Setting id="accounts"><View style={section}>
       <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
         <Text accessibilityRole="header" style={heading}>{t("Paseo 실행기", "Paseo providers")}</Text>
         <Button theme={theme} label={loading ? t("실행기 조회 중…", "Loading providers\u2026") : t("실행기·모델 새로 고침", "Refresh providers and models")} disabled={!readScope || settingsDisabled} onPress={() => void refresh()} />
@@ -290,8 +293,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
           if (live.current) await refresh(!!result);
         }} />}
       {feedbackArea === "provider" && feedback}
-    </View>
-    {!projectId && data && <UsageRouting theme={theme} providers={data.providers} reports={data.usage ?? []} supplemental={data.displayUsage} busy={settingsDisabled}
+    </View></Setting>
+    {!projectId && data && <Setting id="usage"><UsageRouting theme={theme} providers={data.providers} reports={data.usage ?? []} supplemental={data.displayUsage} busy={settingsDisabled}
       usage={{ enabled: data.usageRouting ?? false, ready: !!data.usage, onToggle: () => void (async () => {
         if (!settingsAreCurrent()) return;
         const result = await act(() => changeUsageRouting({enabled:!data.usageRouting,expectedRevision:data.revision}), t("사용량으로 순서를 정하는 설정을 저장했습니다.","Saved the usage ordering preference."), "accounts");
@@ -302,11 +305,16 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
         const result = await act(() => includeProvider({ provider, included, expectedRevision: data.revision }),
           included ? t("이 계정을 자동 배정에 사용합니다.", "This account is used for automatic assignment.") : t("이 계정을 자동 배정에서 껐습니다.", "This account is off for automatic assignment."), "accounts");
         if (live.current) await refresh(!!result);
-      }} />}
+      }} /></Setting>}
     {feedbackArea === "accounts" && feedback}
-    <View style={section}>
-      <Text accessibilityRole="header" style={heading}>{t("모델 배정", "Model routing")}</Text>
-      <Text style={{ color: muted }}>{t("어떤 일에 어떤 모델을 쓰는지 한눈에 보고, 그 줄에서 바로 바꿉니다. 바꾼 내용은 바로 저장되어 다음 배정부터 적용됩니다.", "See which model each kind of work uses and change it on its row. Changes are saved at once and apply from the next assignment.")}</Text>
+    <Setting id="models">
+      <Text style={{ color: muted }}>{t("변경 사항은 즉시 저장되며 다음 배정부터 적용됩니다. 코디네이터 모델은 다음 세션을 만들 때 적용됩니다.", "Edits save immediately and apply to new assignments. The coordinator model applies when you start a new coordinator session.")}</Text>
+      {data && <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
+        <Text style={{ color, fontWeight: "600", flexShrink: 1 }}>{projectId
+          ? projectNames.get(projectId) ?? t("사용할 수 없는 프로젝트", "Unavailable project")
+          : t("보드 기본값", "Board defaults")}</Text>
+        {hasScope && <ScopeLink />}
+      </View>}
       {routingSettings && <RouteEditor key={JSON.stringify(projectId)} data={routingSettings.data} projectId={projectId}
         theme={theme} busy={settingsDisabled} save={(grade, candidates, expectedRevision) => {
           if (!projectId) return saveRouting({ grade, candidates, expectedRevision });
@@ -314,8 +322,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
           return Promise.resolve({ ok: false, message: t("코디네이터 모델은 보드 설정에서 바꿔 주세요.", "Change the coordinator model in board settings."), revision: null });
         }} />}
       {feedbackArea === "routing" && feedback}
-    </View>
-    {configured && coordinator && <CoordinatorReplace theme={theme} coordinator={coordinator} data={data} loading={loading} disabled={busy}
+    </Setting>
+    {configured && coordinator && <Setting id="replace"><CoordinatorReplace currentTitle={currentTitle} theme={theme} coordinator={coordinator} data={data} loading={loading} disabled={busy}
       reload={() => void refresh()} onReplaced={refreshBoard}
       extraAction={replacing => <Button theme={theme} label={t("다이제스트 요청", "Request digest")}
         disabled={busy || replacing || photoDraft.reading}
@@ -323,8 +331,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       footer={<>
         <RetiredCoordinator theme={theme} coordinator={coordinator} open={openCoordinator} />
         <DigestFeedback theme={theme} feedback={digest.feedback} />
-      </>} />}
-  </View>;
+      </>} /></Setting>}
+  </>;
 
   return <View style={section}>
     <View style={{ ...wrap, alignItems: "center" }}>
