@@ -74,8 +74,9 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       await lifecycle.pinCurrent(paseo, coordinator, workspaceId);
       return { ok: true };
     });
-    server.handle(operationState, async ({ view }, { paseo }) => {
+    server.handle(operationState, async ({ view, refreshProviders }, { paseo }) => {
       const settings = view !== "setup";
+      if (settings && refreshProviders && typeof paseo.providers.refresh === "function") await paseo.providers.refresh();
       const initial = settings ? null : store.read();
       const needUsage = !initial || (initial.usageRouting && !initial.routing.M);
       const [directory, usage, projectList] = await Promise.all([
@@ -178,11 +179,11 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         if ("projectId" in input) {
           requireManagedProject(scope.projects, input.projectId);
           const overrides = { ...projectRouteOverrides(scope.projectRouting, input.projectId) };
-          if (candidates.length) overrides[input.grade] = candidates;
+          if (candidates.length || input.keepEmpty) overrides[input.grade] = candidates;
           else delete overrides[input.grade];
           if (Object.keys(overrides).length) scope.projectRouting = { ...scope.projectRouting, [input.projectId]: overrides };
           else delete scope.projectRouting[input.projectId];
-        } else if (candidates.length) scope.routing[input.grade] = candidates;
+        } else if (candidates.length || input.keepEmpty) scope.routing[input.grade] = candidates;
         else delete scope.routing[input.grade];
         scope.routingRevision++;
       });

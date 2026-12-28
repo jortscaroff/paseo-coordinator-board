@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { modelChoices, pickedRoute, providerHeadroom, routeEfforts } from "../client/model-choices";
 import {
-  addCandidate, boardCandidates, canAdd, canRemove, dismissFailure, editAnnouncement, editableCandidates, expireEdits, lostToAnotherChange, maxCandidates, moveFirst, moveUp, nextExpiry, removeCandidate,
+  addCandidate, boardCandidates, canAdd, dismissFailure, editAnnouncement, editableCandidates, expireEdits, lostToAnotherChange, maxCandidates, moveFirst, moveUp, nextExpiry, removeCandidate,
   saveConflicted, saveFailed, saveStarted, saveSucceeded, sameList, setEffort, undoIssue, undoTarget, undoWindowMs, type RoutingEdits,
 } from "../client/routing-edit";
 import { gradeLabel, gradePurpose, modeLabel, routeLabel, routingGrades, routingOverview, routingRow } from "../client/routing-overview";
@@ -127,6 +127,10 @@ test("a host with one provider, or none, still fills every row", () => {
 test("the first change to an unsaved grade starts from the candidates the person was looking at", () => {
   expect(editableCandidates(directory(), "C")).toEqual([opus, sol, sonnet, gemini]);
   expect(editableCandidates(directory({ routing: { C: [gemini] } }), "C")).toEqual([gemini]);
+  expect(editableCandidates(directory({ routing: { C: [] } }), "C")).toEqual([]);
+  const empty = routingRow(directory({ routing: { C: [] } }), "C");
+  expect(empty).toMatchObject({ mode: "custom", active: null, candidates: [] });
+  expect(empty.notice).toContain("저장된 배정 후보가 없습니다");
 });
 
 test("a first change on a grade decided by usage keeps the model in use instead of returning to the board's first", () => {
@@ -186,15 +190,20 @@ test("candidates are added first or last, moved up, removed and given another ef
   expect(moveFirst(list, 9)).toEqual(list);
   expect(removeCandidate(list, 0)).toEqual([sol]);
   expect(removeCandidate([opus], 0)).toEqual([]);
-  // Removing the last saved candidate returns the grade to the recommendation. The recommendation's only candidate stays.
-  expect(canRemove([opus], true)).toBe(true);
-  expect(canRemove([opus], false)).toBe(false);
-  expect(canRemove([opus, sol], false)).toBe(true);
   expect(setEffort(list, 0, "xhigh")).toEqual([{ ...opus, effort: "xhigh" }, sol]);
   expect(setEffort(list, 1, null)[1].effort).toBeNull();
   expect(list).toEqual([opus, sol]);
   expect(sameList(list, [opus, sol])).toBe(true);
   expect(sameList(list, [sol, opus])).toBe(false);
+  expect(sameList(undefined, [])).toBe(false);
+  expect(sameList(undefined, undefined)).toBe(true);
+});
+
+test("reordering the board's recommendations always fits the saved list limit", () => {
+  const catalog = Array.from({ length: maxCandidates + 2 }, (_, n) => model("provider-" + n, "example"));
+  const candidates = boardCandidates({ catalog }, "C");
+  expect(candidates).toHaveLength(maxCandidates);
+  expect(moveFirst(candidates, maxCandidates - 1)[0]).toEqual(candidates[maxCandidates - 1]);
 });
 
 test("a full list takes no new model but can still reorder one it holds", () => {
@@ -213,11 +222,14 @@ test("a saved change can be undone once, for a few seconds", () => {
   expect(edits.C?.note).toBe("saved");
   expect(undoTarget(edits, "C", now + undoWindowMs - 1)).toEqual([opus]);
   expect(undoTarget(edits, "C", now + undoWindowMs)).toBeNull();
+  edits = saveSucceeded({}, "C", undefined, now);
+  expect(edits.C?.undo).toEqual({ previous: undefined, until: now + undoWindowMs });
+  expect(undoTarget(edits, "C", now)).toBeUndefined();
   // Undoing saves the earlier list. That save offers no further undo.
   edits = saveSucceeded(saveStarted(edits, "C"), "C", null, now + 1000);
   expect(edits.C?.note).toBe("undone");
   expect(undoTarget(edits, "C", now + 1001)).toBeNull();
-  // The list before a grade's first saved change is empty: undo goes back to the recommendation.
+  // Undoing an addition to a cleared list restores its explicit empty state.
   expect(undoTarget(saveSucceeded({}, "D", [], now), "D", now)).toEqual([]);
 });
 

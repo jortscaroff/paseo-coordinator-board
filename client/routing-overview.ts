@@ -48,15 +48,15 @@ export function routingRow(data: Directory, grade: Grade, t: Translate = koreanT
   const active = resolveRoute(grade, data.routing, data.catalog, false, usage);
   // An unsaved grade lists the candidate in use first: that is the order a first change would save.
   const listed = saved ?? boardCandidates(data, grade);
-  const preferred = saved ? null : resolveRoute(grade, {}, data.catalog);
+  const preferred = saved !== undefined ? null : resolveRoute(grade, {}, data.catalog);
   const candidates = listed.map(route => {
-    const issue = saved ? savedCandidateIssue(data, grade, route, t) : null;
+    const issue = saved !== undefined ? savedCandidateIssue(data, grade, route, t) : null;
     return { route, issue, active: !!active && sameRoute(active, route), efforts: issue ? [] : routeEfforts(data, route) };
   });
   const first = candidates[0];
-  const mode: RoutingMode = saved ? "custom" : active && preferred && !sameRoute(active, preferred) ? "usage" : "recommended";
+  const mode: RoutingMode = saved !== undefined ? "custom" : active && preferred && !sameRoute(active, preferred) ? "usage" : "recommended";
   const notice = !active ? explainEmptyRoute(data, grade, t, resetLabel)
-    : saved && first?.issue ? t(`1순위 ${first.route.provider} / ${first.route.model}을 쓸 수 없어 예비 후보를 씁니다 · ${first.issue}`,
+    : saved !== undefined && first?.issue ? t(`1순위 ${first.route.provider} / ${first.route.model}을 쓸 수 없어 예비 후보를 씁니다 · ${first.issue}`,
       `Priority 1 (${first.route.provider} / ${first.route.model}) is unavailable, so a fallback is in use · ${first.issue}`)
       : null;
   return { grade, label: gradeLabel(grade, t), purpose: gradePurpose(grade, t), mode, active, candidates,

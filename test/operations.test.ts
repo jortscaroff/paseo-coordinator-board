@@ -148,6 +148,45 @@ test("initial setup requests only the diagnostics needed for its coordinator pre
   expect(settings.providers.find((p: { id: string }) => p.id === "custom-agent")?.label).toBe("My Code Studio");
 });
 
+test("manual settings refresh refreshes the host provider snapshot before reading its model catalog", async () => {
+  const s = scenario();
+  s.activity.providers.push("claude");
+  let refreshed = false;
+  const sdk = { ...s.paseo, providers: {
+    ...s.paseo.providers,
+    refresh: async () => { s.events.push("providers.refresh"); refreshed = true; return {}; },
+    listModels: async (provider: string) => {
+      s.events.push(`providers.models:${provider}`);
+      if (provider === "claude" && refreshed) return { models: [
+        { id: "claude-sonnet-5-6", label: "Sonnet 5.6", thinkingOptions: [{ id: "high" }], isDefault: true },
+      ] };
+      return s.paseo.providers.listModels(provider);
+    },
+  } };
+
+  await s.call(operationState, { view: "setup" }, sdk);
+  const ordinary = await s.call(operationState, {}, sdk);
+  expect(s.events).not.toContain("providers.refresh");
+  expect(ordinary.catalog.some((model: { provider: string; model: string }) => model.provider === "claude" && model.model === "claude-sonnet-5-6")).toBe(false);
+  s.events.length = 0;
+
+  const refreshedState = await s.call(operationState, { refreshProviders: true }, sdk);
+  expect(s.events[0]).toBe("providers.refresh");
+  expect(s.events.indexOf("providers.refresh")).toBeLessThan(s.events.indexOf("providers.list"));
+  expect(s.events.indexOf("providers.refresh")).toBeLessThan(s.events.indexOf("providers.models:claude"));
+  expect(refreshedState.catalog.some((model: { provider: string; model: string }) => model.provider === "claude" && model.model === "claude-sonnet-5-6")).toBe(true);
+});
+
+test("an unavailable refresh API still allows reads, but a host refresh error is not a successful update", async () => {
+  const s = scenario();
+  const revision = s.store.read().routingRevision;
+  const state = await s.call(operationState, { refreshProviders: true }, s.paseo);
+  expect(state.catalog.length).toBeGreaterThan(0);
+  const sdk = { ...s.paseo, providers: { ...s.paseo.providers, refresh: async () => { throw new Error("refresh failed"); } } };
+  await expect(s.call(operationState, { refreshProviders: true }, sdk)).rejects.toThrow("refresh failed");
+  expect(s.store.read().routingRevision).toBe(revision);
+});
+
 test("settings keep board defaults when Paseo cannot list projects", async () => {
   const s = scenario();
   s.store.change(scope => {
@@ -400,6 +439,34 @@ test("a saved C-grade route reaches the actual worker, the local coordinator is 
   expect(s.sessions.get(receipt.sessionId)).toMatchObject({parent: coordinator, config: {provider: "cursor/gemini-4-neon-high"}, prompt: job.prompt});
 });
 
+test("explicit empty routing survives reload and dispatches no default in board and project scopes", async () => {
+  const s = scenario();
+  const routeFor = async (projectId?: string) => (await s.tool("plan_board_assignment", projectId ? { projectId } : {})).routes
+    .find(row => row.grade === "C")?.route;
+
+  await s.call(updateRouting, { grade: "C", candidates: [], keepEmpty: true, expectedRevision: 0 });
+  expect(s.store.read().routing.C).toEqual([]);
+  expect((await s.call(operationState, {})).routing.C).toEqual([]);
+  expect(await routeFor()).toBeNull();
+  await expect(s.tool("assign_board_worker", { job })).rejects.toThrow(/미리보기/);
+  expect(s.sessions.size).toBe(0);
+
+  // An empty list without keepEmpty retains the older reset-to-inherited behavior.
+  await s.call(updateRouting, { grade: "C", candidates: [], expectedRevision: 1 });
+  expect(Object.hasOwn(s.store.read().routing, "C")).toBe(false);
+  expect(await routeFor()).toEqual(route);
+
+  await s.call(updateRouting, { projectId, grade: "C", candidates: [], keepEmpty: true, expectedRevision: 2 });
+  expect((await s.call(operationState, {})).projectRouting[projectId].C).toEqual([]);
+  expect(await routeFor(projectId)).toBeNull();
+  expect((await s.call(operationState, {})).routing).toEqual({});
+  await expect(s.tool("assign_board_worker", { job })).rejects.toThrow(/미리보기/);
+  expect(s.sessions.size).toBe(0);
+  await s.call(updateRouting, { projectId, grade: "C", candidates: [], expectedRevision: 3 });
+  expect((await s.call(operationState, {})).projectRouting).toEqual({});
+  expect(await routeFor(projectId)).toEqual(route);
+});
+
 test("routing settings return the current managed catalog and its overrides together", async () => {
   const s = scenario();
   const other = "other-project";
@@ -601,13 +668,13 @@ test("preference reads discard only malformed project routing and provider exclu
   const path = join(s.dir, "scope.json");
   const saved = {
     ...s.store.read(), routing: { A: [route] }, routingRevision: 7,
-    projectRouting: { valid: { D: [alternate] }, broken: { D: [] }, "": { C: [route] } },
+    projectRouting: { valid: { D: [alternate] }, empty: { C: [] }, broken: { D: [{ provider: "", model: "broken", effort: null }] }, "": { C: [route] } },
     projectExcludedProviders: { valid: [123], broken: ["cursor"], "": ["codex"], oversized: Array(257).fill("codex") },
   };
   writeFileSync(path, JSON.stringify(saved));
   const restored = s.store.read();
   expect(restored).toMatchObject({ coordinator, routing: saved.routing, routingRevision: 7 });
-  expect(restored.projectRouting).toEqual({ valid: { D: [alternate] } });
+  expect(restored.projectRouting).toEqual({ valid: { D: [alternate] }, empty: { C: [] } });
   expect(restored.projectExcludedProviders).toEqual({ broken: ["cursor"] });
 
   writeFileSync(path, JSON.stringify({ ...saved, projectRouting: null, projectExcludedProviders: [] }));
@@ -882,6 +949,22 @@ function replacementScenario() {
   const replace = {replace:true, expectedCoordinator:coordinator};
   return { ...s, picked, replace };
 }
+
+test("clearing M keeps the current coordinator and refuses a stale automatic replacement", async () => {
+  const s = replacementScenario();
+  await s.call(updateRouting, { grade: "M", candidates: [], keepEmpty: true, expectedRevision: 0 });
+  const state = await s.call(operationState, { view: "setup" });
+  expect(state.routing.M).toEqual([]);
+  expect(state.coordinatorMode).toBeNull();
+  await expect(s.call(setupCoordinator, { ...s.replace, expectedRoute: route, expectedModeId: "auto-review" }))
+    .rejects.toThrow(/바뀌었습니다/);
+  expect(s.sessions.size).toBe(0);
+  expect(s.store.read().coordinator).toBe(coordinator);
+
+  const next = await s.call(setupCoordinator, { ...s.replace, expectedRoute: s.picked, expectedModeId: "auto", selection: "once" });
+  expect(s.store.read().coordinator).toBe(next.sessionId);
+  expect(s.store.read().routing.M).toEqual([]);
+});
 
 test("a model picked for one replacement is used without changing the saved routing", async () => {
   const s = replacementScenario();

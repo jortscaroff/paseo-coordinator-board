@@ -15,7 +15,7 @@ export function boardCandidates(data: Pick<Directory, "catalog" | "usage" | "usa
   const list = recommendedRoutes(grade, data.catalog);
   const active = resolveRoute(grade, {}, data.catalog, false, data.usageRouting ? data.usage : undefined);
   const index = active ? list.findIndex(route => sameRoute(route, active)) : -1;
-  return index > 0 ? moveFirst(list, index) : list;
+  return (index > 0 ? moveFirst(list, index) : list).slice(0, maxCandidates);
 }
 
 // The list an edit starts from. An unsaved grade starts from the board's own candidates, so the
@@ -35,10 +35,6 @@ export function canAdd(list: readonly RouteChoice[], route: RouteChoice) {
 export function removeCandidate(list: readonly RouteChoice[], index: number): RouteChoice[] {
   return list.filter((_, position) => position !== index);
 }
-// The board's own list cannot be saved empty: with its only candidate removed there is nothing to save.
-export function canRemove(list: readonly RouteChoice[], saved: boolean) {
-  return saved || list.length > 1;
-}
 export function moveUp(list: readonly RouteChoice[], index: number): RouteChoice[] {
   if (index <= 0 || index >= list.length) return [...list];
   const next = [...list];
@@ -52,15 +48,18 @@ export function moveFirst(list: readonly RouteChoice[], index: number): RouteCho
 export function setEffort(list: readonly RouteChoice[], index: number, effort: string | null): RouteChoice[] {
   return list.map((candidate, position) => position === index ? { ...candidate, effort } : candidate);
 }
-export const sameList = (a: readonly RouteChoice[], b: readonly RouteChoice[]) => JSON.stringify(a) === JSON.stringify(b);
+export function sameList(a: readonly RouteChoice[] | undefined, b: readonly RouteChoice[] | undefined) {
+  if (a === undefined || b === undefined) return a === b;
+  return a.length === b.length && a.every((route, i) => sameRoute(route, b[i]));
+}
 
 // What each grade's row is showing about its last change. Kept per grade, so opening another
 // grade never drops a change that failed to save.
 export type RowEdit = {
   saving?: boolean;
-  failed?: { candidates: RouteChoice[]; message: string };
-  // The list saved before the last change. An empty list means the board's own recommendation.
-  undo?: { previous: RouteChoice[]; until: number };
+  failed?: { candidates: RouteChoice[] | undefined; message: string };
+  // The saved list before the last change. An absent list means the board's own recommendation.
+  undo?: { previous: RouteChoice[] | undefined; until: number };
   note?: "saved" | "undone" | "conflict";
   noteUntil?: number;
   // The change turned a grade that followed remaining usage into a saved order.
@@ -72,16 +71,16 @@ export function saveStarted(edits: RoutingEdits, grade: Grade): RoutingEdits {
   return { ...edits, [grade]: { saving: true } };
 }
 // `previous` is null when the save was itself an undo: an undo is offered once.
-export function saveSucceeded(edits: RoutingEdits, grade: Grade, previous: RouteChoice[] | null, now: number, leftUsage = false): RoutingEdits {
+export function saveSucceeded(edits: RoutingEdits, grade: Grade, previous: RouteChoice[] | undefined | null, now: number, leftUsage = false): RoutingEdits {
   const until = now + undoWindowMs;
-  return { ...edits, [grade]: previous ? { note: "saved", noteUntil: until, undo: { previous, until }, ...(leftUsage ? { leftUsage } : {}) } : { note: "undone", noteUntil: until } };
+  return { ...edits, [grade]: previous !== null ? { note: "saved", noteUntil: until, undo: { previous, until }, ...(leftUsage ? { leftUsage } : {}) } : { note: "undone", noteUntil: until } };
 }
 
 // Undo saves the earlier list again, and the server accepts an unusable candidate only while it is still
 // saved. An earlier list holding one that has since left cannot be restored.
-export function undoIssue(data: Directory, grade: Grade, previous: readonly RouteChoice[], t: Translate = koreanText): string | null {
+export function undoIssue(data: Directory, grade: Grade, previous: readonly RouteChoice[] | undefined, t: Translate = koreanText): string | null {
   const saved = data.routing[grade] ?? [];
-  const lost = previous.find(route => !saved.some(kept => sameRoute(kept, route)) && savedCandidateIssue(data, grade, route, t) !== null);
+  const lost = previous?.find(route => !saved.some(kept => sameRoute(kept, route)) && savedCandidateIssue(data, grade, route, t) !== null);
   return lost ? t(`이전 목록의 ${lost.provider} / ${lost.model}을 지금은 쓸 수 없어 되돌릴 수 없습니다.`, `Cannot undo: ${lost.provider} / ${lost.model} from the earlier list is unavailable now.`) : null;
 }
 
@@ -94,14 +93,14 @@ export function editAnnouncement(edit: RowEdit | undefined, label: string, t: Tr
   if (edit.note === "saved") return t(`${label} 저장됨.`, `${label}: saved.`);
   return null;
 }
-export function saveFailed(edits: RoutingEdits, grade: Grade, candidates: RouteChoice[], message: string): RoutingEdits {
+export function saveFailed(edits: RoutingEdits, grade: Grade, candidates: RouteChoice[] | undefined, message: string): RoutingEdits {
   return { ...edits, [grade]: { failed: { candidates, message } } };
 }
 // Someone else changed the routing first. The latest list is shown and the attempted change is dropped.
 export function saveConflicted(edits: RoutingEdits, grade: Grade, now: number): RoutingEdits {
   return { ...edits, [grade]: { note: "conflict", noteUntil: now + undoWindowMs } };
 }
-export function undoTarget(edits: RoutingEdits, grade: Grade, now: number): RouteChoice[] | null {
+export function undoTarget(edits: RoutingEdits, grade: Grade, now: number): RouteChoice[] | undefined | null {
   const undo = edits[grade]?.undo;
   return undo && !edits[grade]?.saving && now < undo.until ? undo.previous : null;
 }

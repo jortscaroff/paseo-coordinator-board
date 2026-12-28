@@ -63,6 +63,14 @@ test("영어 경고를 표시하면서 실행기 이름과 모델 ID를 보존�
   expect(data.routing.C).toEqual([row]);
 });
 
+test("an explicitly empty saved list is explained as a deliberate no-route choice", () => {
+  const data = { providers: [provider("codex")], catalog: [model("codex", "first")], routing: { C: [] } };
+  expect(explainEmptyRoute(data, "C")).toContain("저장된 배정 후보가 없습니다");
+  expect(explainEmptyRoute(data, "C", (_ko, english) => english, "Use board default"))
+    .toContain("Use board default");
+  expect(explainEmptyRoute(data, "C", (_ko, english) => english, null)).toBe("No assignment candidates are saved for this grade.");
+});
+
 test("the project preview and model browser use effective providers while retaining saved candidates", () => {
   const codex = { provider: "codex", model: "first", effort: "high" };
   const cursor = { provider: "cursor", model: "second", effort: null };

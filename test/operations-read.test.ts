@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { canEditOperations, updateOperationsRead, type OperationsScope } from "../client/operations-read";
+import { canEditOperations, canRetryWithoutOptions, updateOperationsRead, type OperationsScope } from "../client/operations-read";
 import type { Operations } from "../shared/operations";
 
 const scope: OperationsScope = { view: "settings", membership: "project" };
@@ -25,4 +25,15 @@ test("old settings actions cannot edit during a refresh, after a newer read, or 
   expect(canEditOperations(updateOperationsRead(read, scope, 2, "loading"), "project", active, 2)).toBe(false);
   expect(canEditOperations(read, "project", { ...active, selectedProject: null }, 1)).toBe(false);
   expect(canEditOperations(read, "project", { ...active, readScope: { ...scope } }, 1)).toBe(false);
+});
+
+test("only an unsupported refresh option permits falling back to a cached provider read", () => {
+  const refresh = { refreshProviders: true } as const;
+  expect(canRetryWithoutOptions(refresh, new Error('Unrecognized key: "refreshProviders"'))).toBe(true);
+  expect(canRetryWithoutOptions(refresh, new Error('{"code":"unrecognized_keys","keys":["refreshProviders"]}'))).toBe(true);
+  expect(canRetryWithoutOptions(refresh, new Error("Invalid input for provider"))).toBe(false);
+  expect(canRetryWithoutOptions(refresh, new Error("Invalid RPC input for refreshProviders"))).toBe(false);
+  expect(canRetryWithoutOptions(refresh, new Error("Unexpected key: model"))).toBe(false);
+  expect(canRetryWithoutOptions({ view: "setup" }, new Error("Invalid RPC input"))).toBe(true);
+  expect(canRetryWithoutOptions({}, new Error("Invalid input"))).toBe(false);
 });

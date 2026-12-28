@@ -26,18 +26,21 @@ export function providerHeadroom(reports: readonly AccountUsage[] | undefined, p
   return Math.min(...live.map(w => w.remainingPct!));
 }
 
+const searchText = (text: string) => text.toLowerCase().replace(/(\d)\.(?=\d)/g, "$1-");
+
 // The models a grade may use, grouped by provider. Models the grade cannot use stay visible with the reason.
 export function modelChoices(data: ModelDirectory, grade: Grade, query: string, t: Translate = koreanText, taken: readonly RouteChoice[] = [], now = Date.now()) {
   const usage = data.usageRouting ? data.usage : undefined;
   const recommended = resolveRoute(grade, {}, data.catalog, false, usage);
   const current = resolveRoute(grade, data.routing, data.catalog, false, usage);
   const providers = new Map(data.providers.map(provider => [provider.id, provider.label]));
-  const search = query.trim().toLowerCase();
+  const search = searchText(query.trim()).split(/\s+/).filter(Boolean);
   const groups = new Map<string, ChoiceGroup>();
   let count = 0;
   for (const model of data.catalog) {
     const title = providers.get(model.provider) ?? model.provider;
-    if (search && ![model.provider, title, model.model, model.label].join(" ").toLowerCase().includes(search)) continue;
+    const searchable = searchText([model.provider, title, model.model, model.label].join(" "));
+    if (!search.every(term => searchable.includes(term))) continue;
     // Judged alone, a provider lacks only a coordinator mode. Among others it may yield the grade to them.
     const disabled = taken.some(route => sameModel(route, model)) ? t("이미 후보에 있음", "Already a candidate")
       : eligibleProvider(grade, model.provider, false, data.catalog) ? null
@@ -61,7 +64,7 @@ export function modelChoices(data: ModelDirectory, grade: Grade, query: string, 
         : provider.status === "error" ? t("모델 조회 실패", "Model lookup failed") : t("선택할 모델 없음", "No models available"),
   }));
   const hint = count ? null
-    : search ? t("검색 결과가 없습니다. 모델 ID로 검색하거나 검색어를 지워 주세요.", "No matches. Search by model ID or clear your search.")
+    : search.length ? t("검색 결과가 없습니다. 모델 ID로 검색하거나 검색어를 지워 주세요.", "No matches. Search by model ID or clear your search.")
       : t("고를 수 있는 모델이 없습니다. 설정에서 실행기와 모델을 새로 고쳐 주세요.", "No models to choose from. Refresh providers and models in Settings.");
   // A host with one provider needs no group title: every row belongs to it.
   return { groups: ordered, titled: listed.size > 1, count, unavailable, hint };

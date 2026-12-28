@@ -3,13 +3,16 @@ import { useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, Text, View } from "react-native";
 import { projectRouteOverrides, type Grade, type RouteChoice } from "../shared/dispatch";
 import type { Operations } from "../shared/operations";
+import { moveItem } from "./candidate-order";
+import { DragOrderList } from "./drag-order-list";
+import { RemoveButton } from "./remove-button";
 import { Button, type Theme } from "./controls";
 import { useBoardLanguage, type Translate } from "./language";
 import { routeEfforts } from "./model-choices";
 import { ModelPicker } from "./model-picker";
 import { koreanText } from "./route-options";
 import {
-  addCandidate, canAdd, canRemove, dismissFailure, editAnnouncement, editableCandidates, expireEdits, lostToAnotherChange, moveFirst, moveUp, nextExpiry,
+  addCandidate, canAdd, dismissFailure, editAnnouncement, editableCandidates, expireEdits, lostToAnotherChange, moveFirst, moveUp, nextExpiry,
   removeCandidate, saveConflicted, saveFailed, saveStarted, saveSucceeded, sameList, setEffort, undoIssue, undoTarget, type RoutingEdits, type RowEdit,
 } from "./routing-edit";
 import { gradeLabel, modeLabel, routeLabel, routingOverview, type RoutingRow } from "./routing-overview";
@@ -23,7 +26,7 @@ export const wrap = { flexDirection: "row" as const, flexWrap: "wrap" as const, 
 export type RoutingSave = { ok: true } | { ok: false; message: string; revision: number | null };
 type Props = {
   data: Operations; projectId: string | null; theme: Theme; busy: boolean;
-  save: (grade: Grade, candidates: RouteChoice[], revision: number) => Promise<RoutingSave>;
+  save: (grade: Grade, candidates: RouteChoice[] | undefined, revision: number) => Promise<RoutingSave>;
 };
 
 export function RouteEditor({ data, projectId, theme, busy, save }: Props) {
@@ -45,19 +48,19 @@ export function RouteEditor({ data, projectId, theme, busy, save }: Props) {
   const compact = width > 0 && width < 640;
   const overrides = projectId ? projectRouteOverrides(data.projectRouting, projectId) : null;
   const savedCandidates = (grade: Grade) => overrides
-    ? (grade === "M" ? [] : overrides[grade] ?? [])
-    : data.routing[grade] ?? [];
+    ? (grade === "M" ? undefined : overrides[grade])
+    : data.routing[grade];
   const resetLabel = projectId ? t("보드 기본값 따르기", "Use board default") : t("추천으로 되돌리기", "Back to recommended");
-  const rows = routingOverview(data, t, grade => savedCandidates(grade).length ? resetLabel : null)
+  const rows = routingOverview(data, t, grade => savedCandidates(grade) !== undefined ? resetLabel : null)
     .filter(row => !projectId || row.grade !== "M");
 
-  async function commit(grade: Grade, candidates: RouteChoice[], undo = false) {
+  async function commit(grade: Grade, candidates: RouteChoice[] | undefined, undo = false) {
     if (busy || edits[grade]?.saving) return;
     const previous = savedCandidates(grade);
     if (sameList(candidates, previous)) return;
     const revision = data.revision;
     // A grade that followed remaining usage stops doing so once it has a saved order.
-    const leftUsage = !undo && !!candidates.length && rows.find(row => row.grade === grade)?.mode === "usage";
+    const leftUsage = !undo && !!candidates?.length && rows.find(row => row.grade === grade)?.mode === "usage";
     setEdits(current => saveStarted(current, grade));
     const result = await save(grade, candidates, revision);
     if (!live.current) return;
@@ -87,13 +90,13 @@ export function RouteEditor({ data, projectId, theme, busy, save }: Props) {
       </View>}
       {rows.map(row => <GradeRow key={row.grade} row={row} data={data} theme={theme} compact={compact} busy={busy}
         open={open === row.grade} adding={adding === row.grade} edit={edits[row.grade]} usageRouting={!!data.usageRouting}
-        projectScope={!!projectId} canReset={savedCandidates(row.grade).length > 0} resetLabel={resetLabel}
+        projectScope={!!projectId} canReset={savedCandidates(row.grade) !== undefined} resetLabel={resetLabel}
         undoBlocked={edits[row.grade]?.undo ? undoIssue(data, row.grade, edits[row.grade]!.undo!.previous, t) : null}
         onToggle={() => { setOpen(open === row.grade ? null : row.grade); setAdding(null); }}
         onAdding={value => setAdding(value ? row.grade : null)}
         onChange={next => change(row.grade, next)}
-        onReset={() => void commit(row.grade, [])}
-        onUndo={() => { const target = undoTarget(edits, row.grade, Date.now()); if (target) void commit(row.grade, target, true); }}
+        onReset={() => void commit(row.grade, undefined)}
+        onUndo={() => { const target = undoTarget(edits, row.grade, Date.now()); if (target !== null) void commit(row.grade, target, true); }}
         onRetry={() => { const failed = edits[row.grade]?.failed; if (failed) void commit(row.grade, failed.candidates); }}
         onDismiss={() => setEdits(current => dismissFailure(current, row.grade))} />)}
     </View>
@@ -114,6 +117,7 @@ type RowProps = {
 function GradeRow({ row, data, theme, compact, busy, open, adding, edit, usageRouting, projectScope, canReset, resetLabel, undoBlocked, onToggle, onAdding, onChange, onReset, onUndo, onRetry, onDismiss }: RowProps) {
   const { t } = useBoardLanguage();
   const c = theme.colors;
+  const [reordering, setReordering] = useState(false);
   const locked = busy || !!edit?.saving;
   const list = row.candidates.map(candidate => candidate.route);
   const inherited = projectScope && !canReset;
@@ -147,7 +151,7 @@ function GradeRow({ row, data, theme, compact, busy, open, adding, edit, usageRo
       {row.grade === "M" && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {t("바꿔도 지금 코디네이터는 그대로 일합니다. 다음에 코디네이터를 만들거나 교체할 때 적용됩니다.", "The current coordinator keeps working. This applies the next time a coordinator is created or replaced.")}
       </Text>}
-      {row.mode === "custom" && usageRouting && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+      {row.mode === "custom" && usageRouting && !!list.length && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {t("이 등급은 직접 정한 순서로 고릅니다. 사용량 자동 선택은 적용되지 않습니다.", "This grade follows the order saved here. Usage-based selection does not apply to it.")}
       </Text>}
       {inherited && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
@@ -156,32 +160,51 @@ function GradeRow({ row, data, theme, compact, busy, open, adding, edit, usageRo
       {!projectScope && row.mode !== "custom" && !!list.length && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
         {t("보드가 고른 순서입니다. 여기서 바꾸면 이 등급은 직접 지정으로 저장됩니다.", "This is the board's own order. A change here saves this grade as custom.")}
       </Text>}
-      {row.candidates.map((candidate, index) => <View key={JSON.stringify(candidate.route)}
-        style={{ ...wrap, alignItems: "center", paddingVertical: 4, borderTopWidth: index ? 1 : 0, borderTopColor: c.border }}>
-        <Text selectable style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? "100%" : 260, color: candidate.issue ? c.foregroundMuted : c.foreground }}>
-          <Text style={{ fontWeight: "600" }}>{t(`${index + 1}순위`, `Priority ${index + 1}`)}</Text>
-          {" · " + candidate.route.provider + " / " + candidate.route.model}
-          {candidate.active ? " · " + t("사용 중", "In use") : ""}{candidate.issue ? " · " + candidate.issue : ""}
-        </Text>
-        {candidate.efforts.length > 1 && <View accessibilityLabel={t("추론 강도", "Reasoning effort")} style={{ ...wrap, alignItems: "center" }}>
-          {candidate.efforts.map(effort => <Button key={effort ?? "default"} theme={theme} disabled={locked} selected={effort === candidate.route.effort}
-            label={effort ?? t("기본 강도", "Default effort")}
-            accessibilityLabel={candidate.route.model + " · " + t("추론 강도", "Reasoning effort") + " · " + (effort ?? t("실행기 기본", "Provider default"))}
-            onPress={() => onChange(setEffort(list, index, effort))} />)}
-        </View>}
-        <View style={{ ...wrap, alignItems: "center" }}>
-          {index > 1 && <Button theme={theme} disabled={locked} label={t("맨 위로", "Move to top")}
-            accessibilityLabel={candidate.route.model + " · " + t("맨 위로", "Move to top")} onPress={() => onChange(moveFirst(list, index))} />}
-          {index > 0 && <Button theme={theme} disabled={locked} label={t("위로", "Move up")}
-            accessibilityLabel={candidate.route.model + " · " + t("위로", "Move up")} onPress={() => onChange(moveUp(list, index))} />}
-          {canRemove(list, canReset) && <Button theme={theme} disabled={locked} label={t("빼기", "Remove")}
-            accessibilityLabel={candidate.route.model + " · " + t("빼기", "Remove")} onPress={() => onChange(removeCandidate(list, index))} />}
+      {!!list.length && <View style={{ gap: 4 }}>
+        <View style={{ ...wrap, alignItems: "baseline" }}>
+          <Text accessibilityRole="header" style={{ color: c.foreground, fontWeight: "600" }}>{t("우선순위", "Priority")}</Text>
+          {list.length > 1 && <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("끌어서 순서를 바꾸거나 이동 버튼을 사용하세요", "Drag to reorder or use the move buttons")}</Text>}
         </View>
-      </View>)}
+        <DragOrderList items={row.candidates} itemKey={({ route }) => JSON.stringify([route.provider, route.model, route.effort])}
+          version={data.revision} disabled={locked} handleColor={c.foregroundMuted} accentColor={c.accent}
+          onDragStateChange={setReordering}
+          onReorder={next => onChange(next.map(candidate => candidate.route))}
+          renderItem={(candidate, index, dragHandle, dragging) => <View
+            style={{ ...wrap, alignItems: "center", paddingVertical: 4, borderTopWidth: index ? 1 : 0, borderTopColor: c.border,
+              backgroundColor: dragging ? c.surface1 : undefined }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, flexShrink: 1, minWidth: 0, flexBasis: compact ? "100%" : 260 }}>
+              {dragHandle}
+              <Text selectable style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, color: candidate.issue ? c.foregroundMuted : c.foreground }}>
+                <Text style={{ fontWeight: "600", fontVariant: ["tabular-nums"] }}>{index + 1}</Text>
+                {" · " + candidate.route.provider + " / " + candidate.route.model}
+                {candidate.active ? " · " + t("사용 중", "In use") : ""}{candidate.issue ? " · " + candidate.issue : ""}
+              </Text>
+            </View>
+            {candidate.efforts.length > 1 && <View accessibilityLabel={t("추론 강도", "Reasoning effort")} style={{ ...wrap, alignItems: "center" }}>
+              {candidate.efforts.map(effort => <Button key={effort ?? "default"} theme={theme} disabled={locked || reordering || effort === candidate.route.effort} selected={effort === candidate.route.effort}
+                label={effort ?? t("기본 강도", "Default effort")}
+                accessibilityLabel={candidate.route.provider + " / " + candidate.route.model + " · " + t("추론 강도", "Reasoning effort") + " · " + (effort ?? t("실행기 기본", "Provider default"))}
+                onPress={() => onChange(setEffort(list, index, effort))} />)}
+            </View>}
+            <View style={{ ...wrap, alignItems: "center" }}>
+              {index > 1 && <Button theme={theme} disabled={locked || reordering} label={t("맨 위로", "Move to top")}
+                accessibilityLabel={candidate.route.provider + " / " + candidate.route.model + " · " + t("맨 위로", "Move to top")} onPress={() => onChange(moveFirst(list, index))} />}
+              {index > 0 && <Button theme={theme} disabled={locked || reordering} label={t("위로", "Move up")}
+                accessibilityLabel={candidate.route.provider + " / " + candidate.route.model + " · " + t("위로", "Move up")} onPress={() => onChange(moveUp(list, index))} />}
+              {index < list.length - 1 && <Button theme={theme} disabled={locked || reordering} label={t("아래로", "Move down")}
+                accessibilityLabel={candidate.route.provider + " / " + candidate.route.model + " · " + t("아래로", "Move down")} onPress={() => onChange(moveItem(list, index, index + 1))} />}
+              <RemoveButton theme={theme} disabled={locked || reordering} label={t("제거", "Remove")}
+                accessibilityLabel={row.label + " · " + t(`${candidate.route.provider} / ${candidate.route.model} 후보 제거`, `Remove candidate ${candidate.route.provider} / ${candidate.route.model}`)}
+                onPress={() => onChange(removeCandidate(list, index))} />
+            </View>
+          </View>} />
+      </View>}
       <View style={wrap}>
-        <Button theme={theme} expanded={adding} disabled={locked} label={adding ? t("후보 추가 닫기", "Close add candidate") : t("+ 후보 추가", "+ Add candidate")}
+        <Button theme={theme} expanded={adding} disabled={locked || reordering} label={adding ? t("후보 추가 닫기", "Close add candidate") : t("+ 후보 추가", "+ Add candidate")}
           accessibilityLabel={row.label + " · " + (adding ? t("후보 추가 닫기", "Close add candidate") : t("후보 추가", "Add candidate"))} onPress={() => onAdding(!adding)} />
-        {canReset && <Button theme={theme} disabled={locked} label={resetLabel}
+        {list.length > 0 && <RemoveButton theme={theme} disabled={locked || reordering} label={t("모두 빼기", "Remove all")}
+          accessibilityLabel={row.label + " · " + t("모든 후보 제거", "Remove all candidates")} onPress={() => onChange([])} />}
+        {canReset && <Button theme={theme} disabled={locked || reordering} label={resetLabel}
           accessibilityLabel={row.label + " · " + resetLabel} onPress={onReset} />}
       </View>
       {adding && (compact

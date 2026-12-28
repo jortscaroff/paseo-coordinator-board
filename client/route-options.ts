@@ -42,7 +42,11 @@ export function explainEmptyRoute(
   resetLabel: string | null = t("추천으로 되돌리기", "Back to recommended"),
 ) {
   const saved = data.routing[grade];
-  if (saved?.length) {
+  if (saved !== undefined && saved.length === 0) {
+    const message = t("이 등급에는 저장된 배정 후보가 없습니다.", "No assignment candidates are saved for this grade.");
+    return resetLabel ? message + t(` ‘${resetLabel}’을 선택해 다시 배정할 수 있습니다.`, ` Choose ${resetLabel} to restore routing.`) : message;
+  }
+  if (saved !== undefined) {
     const problems = [...new Set(saved.map(row => savedCandidateIssue(data, grade, row, t)).filter(Boolean))];
     const message = t(`저장된 후보를 사용할 수 없습니다 (${problems.join(", ")}). 실행기 설정을 확인하거나 배정 후보를 바꿔 주세요.`,
       `Saved candidates are unavailable (${problems.join(", ")}). Check provider settings or change the candidate list.`);

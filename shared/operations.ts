@@ -8,7 +8,7 @@ import { catalogModelSchema, providerEntrySchema, workerModeProvider, gradeSchem
 
 export const operationState = defineRpc({
   name: "board.operations",
-  input: z.strictObject({ view: z.literal("setup").optional() }),
+  input: z.strictObject({ view: z.literal("setup").optional(), refreshProviders: z.literal(true).optional() }),
   output: z.object({
     catalog: z.array(catalogModelSchema),
     providers: z.array(providerEntrySchema),
@@ -39,6 +39,7 @@ export const setProviderInclusion = defineRpc({
 });
 const routingEdit = {
   candidates: z.array(routeChoiceSchema).max(12),
+  keepEmpty: z.literal(true).optional(),
   expectedRevision: z.number().int().nonnegative(),
 };
 export const updateRouting = defineRpc({

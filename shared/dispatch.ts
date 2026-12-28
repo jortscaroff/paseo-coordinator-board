@@ -32,7 +32,7 @@ export const catalogModelSchema = z.object({
   efforts: z.array(identifier), isDefault: z.boolean(),
   coordinatorMode: z.object({ id: identifier, label: z.string() }).nullable().optional(),
 });
-const candidateList = z.array(routeChoiceSchema).min(1).max(12);
+const candidateList = z.array(routeChoiceSchema).max(12);
 export const routePolicySchema = z.partialRecord(gradeSchema, candidateList);
 const projectRoutePolicySchema = z.partialRecord(workerGradeSchema, candidateList);
 export const projectRoutingSchema = z.record(dispatchProjectId, projectRoutePolicySchema);

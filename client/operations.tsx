@@ -11,7 +11,7 @@ import {
   setWorkerMode,
   updateRouting,
 } from "../shared/operations";
-import { canEditOperations, updateOperationsRead, type OperationsRead, type OperationsScope } from "./operations-read";
+import { canEditOperations, canRetryWithoutOptions, updateOperationsRead, type OperationsRead, type OperationsScope } from "./operations-read";
 import { resolveRoute } from "../shared/dispatch";
 import { Button, SessionChip, type Theme } from "./controls";
 import { PhotoComposer, usePhotoDraft } from "./photo-composer";
@@ -84,17 +84,20 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     fetchRef.current = fetchState;
     activeSettings.current = { readScope, selectedProject };
   }, [fetchState, readScope, selectedProject]);
-  const refresh = useCallback(async (clearError = true) => {
+  const refresh = useCallback(async (options: { clearError?: boolean; refreshProviders?: true } = {}) => {
+    const { clearError = true, refreshProviders = false } = options;
     if (!live.current || !readScope || activeSettings.current.readScope !== readScope) return;
     const token = ++generation.current;
     const matches = () => live.current && token === generation.current && activeSettings.current.readScope === readScope;
     setRead(previous => updateOperationsRead(previous, readScope, token, "loading"));
     try {
       // An older daemon may still accept only the original empty input.
-      const result = readScope.view === "setup" ? await fetchRef.current({ view: "setup" }).catch(error => {
-        if (!/unrecognized[_ ]keys?|invalid (?:rpc )?input|unexpected key/i.test(String(error))) throw error;
+      const input = readScope.view === "setup" ? { view: "setup" as const }
+        : refreshProviders ? { refreshProviders: true as const } : {};
+      const result = await fetchRef.current(input).catch(error => {
+        if (!canRetryWithoutOptions(input, error)) throw error;
         return fetchRef.current({});
-      }) : await fetchRef.current({});
+      });
       if (matches()) {
         setRead(previous => updateOperationsRead(previous, readScope, token, result));
         if (result.routingProjectsUnavailable) setProject(null);
@@ -160,7 +163,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     try {
       let failure: string | null = null;
       try { await savePolicy(input); } catch (e) { failure = e instanceof Error ? e.message : String(e); }
-      const latest = live.current ? await refresh(false) : undefined;
+      const latest = live.current ? await refresh({ clearError: false }) : undefined;
       if (failure === null && live.current) refreshBoard();
       return failure === null ? { ok: true } : { ok: false, message: failure, revision: latest?.revision ?? null };
     } finally {
@@ -260,7 +263,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     <View style={section}>
       <View style={{ ...wrap, alignItems: "center", justifyContent: "space-between" }}>
         <Text accessibilityRole="header" style={heading}>{t("Paseo 실행기", "Paseo providers")}</Text>
-        <Button theme={theme} label={loading ? t("실행기 조회 중…", "Loading providers\u2026") : t("실행기·모델 새로 고침", "Refresh providers and models")} disabled={!readScope || settingsDisabled} onPress={() => void refresh()} />
+        <Button theme={theme} label={loading ? t("실행기 조회 중…", "Loading providers\u2026") : t("실행기·모델 새로 고침", "Refresh providers and models")} disabled={!readScope || settingsDisabled} onPress={() => void refresh({ refreshProviders: true })} />
       </View>
       {!readScope && <Text style={{ color: muted }}>{t("프로젝트 목록을 확인하고 있습니다.", "Waiting for the managed project list.")}</Text>}
       {routingSettings && <Text style={{ color: muted }}>{!canEditProviders
@@ -274,7 +277,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
           if (!settingsAreCurrent() || projectId) return;
           const result = await act(() => saveWorkerMode({ provider, modeId, expectedRevision: data.revision }),
             t("다음 작업 세션의 권한을 저장했습니다.", "Saved permissions for new worker sessions."), "provider");
-          if (live.current) await refresh(!!result);
+          if (live.current) await refresh({ clearError: !!result });
         }}
         change={async (provider, included) => {
           if (!settingsAreCurrent()) return;
@@ -287,7 +290,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
                 : t("이 실행기를 보드 배정에서 제외했습니다.", "Provider excluded from board routing."),
             "provider",
           );
-          if (live.current) await refresh(!!result);
+          if (live.current) await refresh({ clearError: !!result });
         }} />}
       {feedbackArea === "provider" && feedback}
     </View>
@@ -295,13 +298,13 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       usage={{ enabled: data.usageRouting ?? false, ready: !!data.usage, onToggle: () => void (async () => {
         if (!settingsAreCurrent()) return;
         const result = await act(() => changeUsageRouting({enabled:!data.usageRouting,expectedRevision:data.revision}), t("사용량으로 순서를 정하는 설정을 저장했습니다.","Saved the usage ordering preference."), "accounts");
-        if (live.current) await refresh(!!result);
+        if (live.current) await refresh({ clearError: !!result });
       })() }}
       onInclude={async (provider, included) => {
         if (!settingsAreCurrent()) return;
         const result = await act(() => includeProvider({ provider, included, expectedRevision: data.revision }),
           included ? t("이 계정을 자동 배정에 사용합니다.", "This account is used for automatic assignment.") : t("이 계정을 자동 배정에서 껐습니다.", "This account is off for automatic assignment."), "accounts");
-        if (live.current) await refresh(!!result);
+        if (live.current) await refresh({ clearError: !!result });
       }} />}
     {feedbackArea === "accounts" && feedback}
     <View style={section}>
@@ -309,8 +312,9 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       <Text style={{ color: muted }}>{t("어떤 일에 어떤 모델을 쓰는지 한눈에 보고, 그 줄에서 바로 바꿉니다. 바꾼 내용은 바로 저장되어 다음 배정부터 적용됩니다.", "See which model each kind of work uses and change it on its row. Changes are saved at once and apply from the next assignment.")}</Text>
       {routingSettings && <RouteEditor key={JSON.stringify(projectId)} data={routingSettings.data} projectId={projectId}
         theme={theme} busy={settingsDisabled} save={(grade, candidates, expectedRevision) => {
-          if (!projectId) return saveRouting({ grade, candidates, expectedRevision });
-          if (grade !== "M") return saveRouting({ grade, candidates, expectedRevision, projectId });
+          const edit = { candidates: candidates ?? [], expectedRevision, ...(candidates?.length === 0 && { keepEmpty: true as const }) };
+          if (!projectId) return saveRouting({ grade, ...edit });
+          if (grade !== "M") return saveRouting({ grade, ...edit, projectId });
           return Promise.resolve({ ok: false, message: t("코디네이터 모델은 보드 설정에서 바꿔 주세요.", "Change the coordinator model in board settings."), revision: null });
         }} />}
       {feedbackArea === "routing" && feedback}

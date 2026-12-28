@@ -21,3 +21,11 @@ export function canEditOperations(read: OperationsRead | null, selectedProject: 
   return !!read?.data && !read.loading && read.request === request && read.scope === active.readScope
     && selectedProject === active.selectedProject;
 }
+
+// A provider can itself report invalid input. Only retry a refresh when the host rejected the option.
+export function canRetryWithoutOptions(input: { view?: "setup"; refreshProviders?: true }, error: unknown) {
+  const message = String(error);
+  const unknownKey = /unrecognized[_ ]keys?|unexpected key/i.test(message);
+  if (input.refreshProviders) return unknownKey && /\brefreshProviders\b/i.test(message);
+  return input.view === "setup" && (unknownKey || /invalid (?:rpc )?input/i.test(message));
+}
