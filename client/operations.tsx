@@ -1,4 +1,3 @@
-import { caretRect } from "./skill-caret";
 import { skillCatalog } from "../shared/skill-picker";
 import { skillPrefix, insertSkill, skillRange, searchSkills, highlightSkill, rememberSkill } from "../shared/skill-reference";
 import { useRpc } from "@getpaseo/plugin/client";
@@ -93,14 +92,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
     try { window.localStorage.setItem("coordinator-board.recent-skills.v1", JSON.stringify(recentSkills)); } catch {}
   }, [recentSkills]);
   const matches = skillOpen ? searchSkills(skills, prefix ?? "", 30, recentSkills) : [];
-  const [caret, setCaret] = useState<{left:number;top:number;bottom:number}>();
   const menuId = useRef("skill-menu-" + Math.random().toString(36).slice(2));
-  useLayoutEffect(() => {
-    if (Platform.OS !== "web" || typeof document === "undefined" || !skillOpen) return;
-    const update = () => { const input = document.activeElement; if (input instanceof HTMLTextAreaElement) setCaret(caretRect(input)); };
-    update(); window.addEventListener("resize",update); window.addEventListener("scroll",update,true);
-    return () => { window.removeEventListener("resize",update); window.removeEventListener("scroll",update,true); };
-  }, [skillOpen,text,cursor]);
   useEffect(() => {
     if (Platform.OS !== "web" || typeof document === "undefined" || !matches.length) return;
     document.getElementById(menuId.current + "-" + (activeSkill % matches.length))?.scrollIntoView({block:"nearest"});
@@ -385,15 +377,7 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
       </>} />}
   </View>;
 
-  const viewport = Platform.OS === "web" && typeof window !== "undefined" ? {width:window.innerWidth,height:window.innerHeight} : {width:340,height:600};
-  const menuWidth = Math.max(0,Math.min(340,viewport.width-8));
-  const below = caret ? viewport.height-caret.bottom-8 : 240;
-  const above = caret ? caret.top-8 : 240;
-  const openAbove = below < 240 && above > below;
-  const menuHeight = Math.max(48,Math.min(240,openAbove ? above : below));
-  const menuLeft = Math.max(4,Math.min(caret?.left ?? 4,viewport.width-menuWidth-4));
-  const menuTop = Math.max(4,openAbove ? (caret?.top ?? 0)-menuHeight-4 : (caret?.bottom ?? 0)+4);
-  const skillMenu = <ScrollView keyboardShouldPersistTaps="handled" style={{maxHeight:Math.min(240, menuHeight), borderWidth:1,borderColor:theme.colors.border,borderRadius:7,backgroundColor:theme.colors.surface0}} contentContainerStyle={{gap:4,padding:4}}>{matches.map((skill, i) => <Pressable nativeID={menuId.current + "-" + i} key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{paddingHorizontal:10,paddingVertical:7,borderRadius:5,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : "transparent",backgroundColor:i === activeSkill % matches.length ? theme.colors.surface2 : theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text numberOfLines={2} style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</ScrollView>;
+  const skillMenu = <ScrollView keyboardShouldPersistTaps="handled" style={{maxHeight:240, borderWidth:1,borderColor:theme.colors.border,borderRadius:7,backgroundColor:theme.colors.surface0}} contentContainerStyle={{gap:4,padding:4}}>{matches.map((skill, i) => <Pressable nativeID={menuId.current + "-" + i} key={skill.name} accessibilityRole="button" accessibilityLabel={"$" + skill.name} accessibilityState={{selected:i === activeSkill % matches.length,disabled:busy}} disabled={busy} onPress={() => chooseSkill(skill.name)} style={{paddingHorizontal:10,paddingVertical:7,borderRadius:5,borderWidth:1,borderColor:i === activeSkill % matches.length ? theme.colors.accent : "transparent",backgroundColor:i === activeSkill % matches.length ? theme.colors.surface2 : theme.colors.surface0}}><Text style={{color,fontWeight:"500"}}>{highlight("$" + skill.name)}</Text>{skill.description && <Text numberOfLines={2} style={{color:muted,fontSize:12}}>{highlight(skill.description)}</Text>}</Pressable>)}</ScrollView>;
 
   return <View style={section}>
     <View style={{ ...wrap, alignItems: "center" }}>
@@ -410,8 +394,8 @@ export function OperationsPanel({ theme, settings, coordinator, configured, proj
             backgroundColor: theme.colors.surface0, borderColor: inputFocused ? theme.colors.accent : muted, borderWidth: 2, borderRadius: 7 }}
           onFocus={() => setInputFocused(true)} onBlur={() => setInputFocused(false)}
           editable={!busy} multiline maxLength={24000} onChangeText={value => { setCursor(undefined); setDismissed(false); setText(value); }} />
+        {matches.length > 0 && !busy && <View style={{alignSelf:"stretch",maxWidth:420}}>{skillMenu}</View>}
       </PhotoComposer>
-      {matches.length > 0 && !busy && <View>{Platform.OS === "web" && caret ? <div onMouseDown={event => event.preventDefault()} style={{position:"fixed",zIndex:1000,left:menuLeft,top:menuTop,width:menuWidth,boxShadow:"0 4px 16px rgba(0,0,0,.16)",borderRadius:7}}>{skillMenu}</div> : skillMenu}</View>}
       <WorkPlacement theme={theme} platform={platform} host={host} setPlatform={setPlatform} setHost={setHost} disabled={busy} />
       <View style={wrap}>
         <SendButton theme={theme} label={t("코디네이터에 요청 보내기", "Send to coordinator")} send={sendRequest} selected={!sendRequest.disabled} />
