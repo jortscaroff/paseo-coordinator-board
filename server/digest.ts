@@ -3,6 +3,7 @@ import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/se
 import { createHash } from "node:crypto";
 import { photoDigest } from "./reply-photos";
 import { PreferenceStore } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 import type { WorkImage } from "../shared/operations";
 import { boardActionName } from "../shared/coordinator-contract";
 
@@ -47,6 +48,7 @@ export async function sendCoordinatorRequest(
   ) {
     throw new Error("코디네이터가 대기 상태일 때 요청할 수 있습니다. 세션에서 현재 작업을 확인하세요.");
   }
+  if (store.read().providerPolicy) await verifyBoardRecipient(paseo, store, expected, { coordinator: true });
   if (store.read().coordinator !== expected) throw new Error("코디네이터가 교체되었습니다. 새로 고쳐 주세요.");
   if (!store.read().projects.length) throw new Error("관리 프로젝트가 변경되었습니다.");
   const images = options.images;

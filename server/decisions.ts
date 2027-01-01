@@ -19,6 +19,7 @@ import { withAssignmentHost } from "./host-assignment";
 import type { NoteStore } from "./notes";
 import { verifiedBoardFact } from "./board-facts";
 import { isManagedCoordinator, type Preferences, type PreferenceStore } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 
 export { decorateDecision } from "./session-decisions";
 
@@ -159,6 +160,17 @@ export class DecisionSender {
       if (!runningReply && !canReceiveBoardInput(agent,input.action==="coordinate" && id===input.recipientId && id!==input.sessionId) &&
         !(!queuedId && canWakeForReply(agent))) throw Error(blocked);
       if (id === input.sessionId && row.activityAt !== agent.updatedAt) throw Error(changed);
+    }
+    if (this.store.read().providerPolicy) {
+      try {
+        await verifyBoardRecipient(paseo, this.store, input.recipientId, {
+          projectId: input.projectId, serverId: destination.serverId,
+          ...(input.action === "coordinate" && { coordinator: true }),
+        });
+      } catch (error) {
+        if (queuedId) throw Error(changed);
+        throw error;
+      }
     }
     const note = this.notes.visible(new Set([row.id]))[row.id];
     // Reconstruct the open card from fresh evidence with the same classification used when it was shown.

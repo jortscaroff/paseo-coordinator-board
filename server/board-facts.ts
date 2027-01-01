@@ -6,6 +6,7 @@ import type { Note, SessionRow } from "../shared/contract";
 import { ConversationReader, type Evidence } from "./conversation";
 import { discoverSessions } from "./discovery";
 import { type Preferences, type PreferenceStore, isManagedCoordinator } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 import type { NoteStore } from "./notes";
 import { isCurrentMembership, managedSessions } from "./session-links";
 
@@ -206,6 +207,10 @@ export class BoardFacts {
       (item.type === "tool_call" && (item.agentMessage || item.name === "heartbeat")))?.item;
     if (coordinatorTimeline.error || coordinatorTimeline.gap || coordinatorTimeline.staleCursor || last?.type !== "user_message" ||
         !(last.clientMessageId === cycle.messageId || last.messageId === cycle.messageId)) throw Error(stale);
+    if (this.store.read().providerPolicy) {
+      await verifyBoardRecipient(paseo, this.store, caller, { coordinator: true, projectId: row.projectId });
+      await verifyBoardRecipient(paseo, this.store, target, { projectId: row.projectId });
+    }
     const note = this.notes.visible(new Set([target]))[target];
     const fact = verifiedBoardFact(row,observed,this.store.read(),note);
     if (!fact || fact.kind === "report" || signature(fact) !== key) throw Error(stale);

@@ -58,10 +58,11 @@ import { workerWatchTick } from "./shared/worker-watch";
 import { WorkerWatch } from "./server/worker-watch";
 import { BoardWaits } from "./server/board-waits";
 import { recoverPlacement } from "./server/placement-recovery";
+import { policyRevision, projectRegistry, requireSamePolicy, settingsGate } from "./server/provider-policy";
+import { verifyBoardRecipient, verifyCoordinator } from "./server/provider-guard";
 import { registerWorkerLaunchGuard } from "./server/worker-launch-guard";
 
 export default function contribute(server: PluginServerContext) {
-  const removeWorkerLaunchGuard = registerWorkerLaunchGuard(server);
   server.registerSettings(hostVisibility);
   server.registerSettings(answeredRequests);
   const queueSettings = server.registerSettings(parallelWait);
@@ -80,6 +81,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(importOpenPullTasks, async (input) => tasks.importOpenPulls(input, "person"));
 
   const prefs = new PreferenceStore(join(dataDir, "scope.json"));
+  const removeWorkerLaunchGuard = registerWorkerLaunchGuard(server, prefs);
   registerCoordinatorWorkspace(server, prefs);
   const workerWatch = new WorkerWatch(prefs, Date.now, recoverPlacement);
   const toolStamps = new CoordinatorToolStamps(prefs);
@@ -521,6 +523,12 @@ export default function contribute(server: PluginServerContext) {
         return !trackedReplyRoute(item,scope.coordinator,managedSessions(rows,scope),folders).recipientId;
       },
       send:async (answer,messageId,images)=>{
+        if (prefs.read().providerPolicy) {
+          await verifyBoardRecipient(paseo, prefs, targetId, {
+            projectId: item.projectId ?? undefined, ...(coordinatorTarget && { coordinator: true }),
+          });
+          if (!current()) throw new Error("수신자가 바뀌었습니다. / The recipient changed.");
+        }
         await handle.send(answer,{messageId,activeTurnBehavior:"steer",...(images?.length ? {images} : {})});
       },
       accepted:(messageId,matches)=>arrived(handle,messageId,matches),
@@ -601,6 +609,12 @@ export default function contribute(server: PluginServerContext) {
     if (!agent || agent.id!==input.coordinatorId || agent.internal || agent.archivedAt ||
         !canReceiveBoardInput(agent,true)) return {status:"unavailable"};
     if (expected()!==input.coordinatorId) return {status:"changed"};
+    if (prefs.read().providerPolicy) {
+      await verifyBoardRecipient(ctx.paseo, prefs, input.coordinatorId, {
+        coordinator: true, projectId: (card.kind === "ledger" ? ledger?.row.item.projectId : card.projectId) ?? undefined,
+      });
+      if (expected() !== input.coordinatorId) return {status:"changed"};
+    }
     const request=control(steerProvider(recipient));
     if (!request) return {status:"changed"};
     invalidateCount();
@@ -624,13 +638,19 @@ export default function contribute(server: PluginServerContext) {
   }));
   server.handle(boardScope, async (change, { paseo }) => {
     const rows = await discoverSessions(paseo);
+    const initial = prefs.read();
+    const revision = policyRevision(initial);
+    const registry = initial.providerPolicy && (change.kind === "project" ? change.enabled : change.sessionId)
+      ? await projectRegistry(paseo) : [];
     if (change.kind === "project") {
       if (change.enabled && !rows.some(r => r.projectId === change.projectId)) {
         const catalog = await paseo.projects.list();
         if (!catalog.projects.some(p => p.projectId === change.projectId)) throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다.");
       }
       prefs.change(scope => {
-        if (scope.projects.includes(change.projectId) !== change.enabled) delete scope.factCycle;
+        requireSamePolicy(revision, scope);
+        const changed = scope.projects.includes(change.projectId) !== change.enabled;
+        if (changed) delete scope.factCycle;
         scope.projects = scope.projects.filter(id => id !== change.projectId);
         if (change.enabled) scope.projects.push(change.projectId);
         else {
@@ -642,10 +662,18 @@ export default function contribute(server: PluginServerContext) {
           releaseUnmanagedCoordinator(rows, scope);
           for (const [id, d] of Object.entries(scope.judgments)) if (d.projectId === change.projectId) delete scope.judgments[id];
         }
+        if (scope.providerPolicy && changed) {
+          if (change.enabled) settingsGate(scope, registry);
+          // A stale coordinator or pending handover may still carry context from the previous scope.
+          setCoordinator(scope, null);
+          delete scope.createdCoordinator;
+        }
         reader.retain(new Set(managedSessions(rows, scope).map(r => r.id)));
       });
     } else {
+      if (initial.providerPolicy && change.sessionId) await verifyCoordinator(paseo, initial, registry, change.sessionId);
       prefs.change(scope => {
+        requireSamePolicy(revision, scope);
         if (change.sessionId && !managedSessions(rows, scope).some(r => r.id === change.sessionId)) throw new Error("관리할 프로젝트의 세션을 선택해 주세요.");
         setCoordinator(scope, change.sessionId);
       });

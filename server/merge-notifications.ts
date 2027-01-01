@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { pullUrl, type MergeNotification, type MergeTarget, type PullMergeActivity } from "../shared/prs";
 import type { PreferenceStore } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 
 type Sdk = PluginHandlerContext["paseo"];
 type Owner = {coordinator: string | null; recipientId: string | null};
@@ -109,6 +110,12 @@ export class MergeNotifications {
           agent.status === "error" || agent.status === "closed") return update("unavailable");
       if (agent.status !== "idle" || agent.activeTurn || agent.pendingPermissions?.length || agent.attentionReason === "permission") {
         return status("queued");
+      }
+      if (this.store.read().providerPolicy) {
+        await verifyBoardRecipient(sdk, this.store, id, {
+          projectId: entry.projectId, ...(id === entry.notificationCoordinator && { coordinator: true }),
+        });
+        if (!stillInRepository() || !sameOwner()) return update("unavailable");
       }
       update("unconfirmed");
       attempted = true;

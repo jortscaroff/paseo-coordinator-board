@@ -1,20 +1,28 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SessionRow } from "../shared/contract";
 import { linkSession, listSessionLinks, type SessionLink } from "../shared/session-links";
+import { policyRevision, projectGate, providerDenied, requireProvider, requireSamePolicy } from "./provider-policy";
+import { verifiedWorkspace } from "./provider-guard";
 import { discoverSessions } from "./discovery";
 import { isManagedCoordinator, setCoordinator, type Preferences, type PreferenceStore } from "./preferences";
 
-type Scope = Pick<Preferences, "projects" | "sessionLinks"> & Partial<Pick<Preferences, "dispatchReceipts">>;
+type Scope = Pick<Preferences, "projects" | "sessionLinks"> & Partial<Pick<Preferences, "dispatchReceipts" | "providerPolicy" | "requireProviderPolicy">>;
 
 function membership(row: SessionRow, scope: Scope) {
   if (row.serverId) {
+    if (scope.requireProviderPolicy) return null;
     const receipt = scope.dispatchReceipts?.[row.id];
     return receipt?.remote && receipt.location.serverId === row.serverId && receipt.sourceProjectId === row.sourceProjectId &&
       scope.projects.includes(receipt.projectId) ? receipt.projectId : null;
   }
   const source = row.sourceProjectId ?? row.projectId;
   const link = scope.sessionLinks?.[row.id];
-  if (link?.sourceProjectId === source && scope.projects.includes(link.targetProjectId)) return link.targetProjectId;
+  if (link?.sourceProjectId === source && scope.projects.includes(link.targetProjectId)) {
+    // Only the default pool can span two projects. Old links cannot import an unmanaged project's context.
+    if (!scope.requireProviderPolicy || (scope.providerPolicy && scope.projects.includes(source) &&
+        !scope.providerPolicy.projects.some(p => p.projectId === source || p.projectId === link.targetProjectId)))
+      return link.targetProjectId;
+  }
   return scope.projects.includes(source) ? source : null;
 }
 
@@ -60,10 +68,21 @@ export function registerSessionLinks(server: PluginServerContext, store: Prefere
   server.handle(linkSession, async (input, { paseo }) => {
     const rows = await discoverSessions(paseo);
     const source = rows.find(row => row.id === input.sessionId && row.projectId === input.sourceProjectId);
+    const initial = store.read();
+    const revision = policyRevision(initial);
     let link: SessionLink | null = null;
     if (input.targetProjectId !== null) {
       if (!source || input.targetProjectId === input.sourceProjectId) throw Error("원래 소속과 다른 관리 프로젝트 및 현재 사용 가능한 원래 세션을 선택하세요.");
       const projects = (await paseo.projects.list()).projects;
+      if (initial.providerPolicy) {
+        if (!initial.projects.includes(input.sourceProjectId)) throw new Error(providerDenied);
+        const agent = (await paseo.agents.ref(input.sessionId).refresh())?.agent;
+        if (!agent || agent.id !== input.sessionId) throw new Error(providerDenied);
+        const workspace = await verifiedWorkspace(paseo, agent.workspaceId);
+        if (workspace.projectId !== input.sourceProjectId) throw new Error(providerDenied);
+        requireProvider(projectGate(initial, input.sourceProjectId, projects, workspace.projectRootPath, workspace.workspaceDirectory ?? undefined), agent.provider);
+        requireProvider(projectGate(initial, input.targetProjectId, projects), agent.provider);
+      }
       const target = projects.find(p => p.projectId === input.targetProjectId);
       if (!target) throw Error("연결할 프로젝트가 이 호스트에 없습니다.");
       link = {
@@ -73,6 +92,7 @@ export function registerSessionLinks(server: PluginServerContext, store: Prefere
       };
     }
     store.change(scope => {
+      requireSamePolicy(revision, scope);
       const existing = scope.sessionLinks[input.sessionId];
       if ((existing?.targetProjectId ?? null) !== input.expectedTargetProjectId || (existing && existing.sourceProjectId !== input.sourceProjectId)) {
         throw Error("세션 연결이 바뀌었습니다. 목록을 새로 고쳐 주세요.");
