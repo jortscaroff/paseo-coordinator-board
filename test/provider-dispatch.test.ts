@@ -16,7 +16,8 @@ type Agent = { id: string; workspaceId: string; cwd: string; provider: string; c
 type Send = { messageId: string; sourceAgentId: string };
 
 function fixture(projectId = "reserved") {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "board-policy-")));
+  // Windows temp paths can use short names. Pin the native spelling used by the host.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "board-policy-")));
   roots.push(root);
   for (const name of ["reserved", "new"]) mkdirSync(join(root, name));
   const projects = ["reserved", "new"].map(projectId => ({
