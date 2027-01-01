@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { createOperations } from "../server/operations";
 import { PreferenceStore } from "../server/preferences";
 import { policyCatalog, policyRoutes, projectGate, providerPolicySchema } from "../server/provider-policy";
@@ -148,7 +148,7 @@ test("replacing the pinned directory with a link cannot silently move the bindin
   expect(() => projectGate(f.store.read(), bound.projectId, f.projects)).toThrow("registered project");
 });
 
-test("external worktrees require a live reciprocal Git link and cannot be registered under a second ID", () => {
+function linkedFixture(separate = false) {
   const f = fixture();
   const [bound] = f.projects;
   const parent = join(f.dir, "container");
@@ -159,12 +159,21 @@ test("external worktrees require a live reciprocal Git link and cannot be regist
   writeFileSync(f.file, JSON.stringify(f.policy));
   const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=" + join(f.dir, "empty"),
     "-c", "commit.gpgSign=false", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", ...args],
-    { cwd: root, shell: false, timeout: 10_000, stdio: "ignore",
+    { cwd: root, shell: false, timeout: 10_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(f.dir, "no-config"), GIT_TERMINAL_PROMPT: "0" } });
-  git("init");
+  git("init", ...(separate ? ["--separate-git-dir=" + join(f.dir, "separate-admin")] : []));
   git("commit", "--allow-empty", "-m", "fixture");
   const linked = join(f.dir, "linked checkout");
   git("worktree", "add", "--detach", linked);
+  const reportedCommon = (cwd: string) => realpathSync.native(
+    git("-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").trim());
+  const otherGate = (projectRootPath: string) => projectGate(f.store.read(), "alias",
+    [...f.projects, { projectId: "alias", projectRootPath }]);
+  return { f, root, parent, bound, linked, git, reportedCommon, otherGate };
+}
+
+test("external worktrees require a live reciprocal Git link and cannot be registered under a second ID", () => {
+  const { f, root, parent, bound, linked } = linkedFixture();
   const gate = (cwd: string) => projectGate(f.store.read(), bound.projectId, f.projects, root, cwd);
   const child = join(linked, "src");
   mkdirSync(child);
@@ -180,6 +189,101 @@ test("external worktrees require a live reciprocal Git link and cannot be regist
   f.projects.push({ ...bound, projectId: "alias", projectRootPath: linked });
   expect(() => gate(linked)).toThrow("registered project");
   expect(() => projectGate(f.store.read(), "alias", f.projects)).toThrow("registered project");
+});
+
+test("a nested marker cannot hide the protected worktree from a second registration", () => {
+  const { f, root, linked, git, reportedCommon, otherGate } = linkedFixture();
+  const child = join(linked, "child");
+  mkdirSync(join(child, ".git"), { recursive: true });
+  expect(reportedCommon(child)).toBe(join(root, ".git"));
+  expect(() => otherGate(child)).toThrow("registered project");
+  // Like a nested repository under the main checkout, it still overlaps after initialization.
+  git("init", child);
+  expect(() => otherGate(child)).toThrow("registered project");
+  const other = join(f.dir, "independent");
+  git("init", other);
+  expect(otherGate(other)?.providers).toEqual(f.policy.defaults.providers);
+});
+
+test("a relocated worktree admin path cannot turn the shared Git directory into a new project", () => {
+  const { f, root, linked, reportedCommon, otherGate } = linkedFixture();
+  const file = join(linked, ".git");
+  const relocated = join(f.dir, "metadata");
+  const gitPath = (path: string) => path.split(sep).join("/");
+  renameSync(readFileSync(file, "utf8").trim().slice("gitdir: ".length), relocated);
+  writeFileSync(file, "gitdir: " + gitPath(relocated) + "\n");
+  writeFileSync(join(relocated, "commondir"), gitPath(join(root, ".git")) + "\n");
+  expect(reportedCommon(linked)).toBe(join(root, ".git"));
+  expect(() => otherGate(linked)).toThrow("registered project");
+  writeFileSync(join(relocated, "commondir"), "../missing\n");
+  expect(() => otherGate(linked)).toThrow("registered project");
+});
+
+test("a separate Git directory still identifies the protected checkout behind a worktree", () => {
+  const { f, root, linked, bound, reportedCommon, otherGate } = linkedFixture(true);
+  expect(reportedCommon(linked)).toBe(reportedCommon(root));
+  expect(() => otherGate(linked)).toThrow("registered project");
+  expect(projectGate(f.store.read(), bound.projectId, f.projects)?.providers).toEqual(f.policy.projects[0].providers);
+  // Only a standard reciprocal entry at the main root can authorize external work.
+  expect(() => projectGate(f.store.read(), bound.projectId, f.projects, root, linked)).toThrow("registered project");
+});
+
+test("a second project cannot claim a protected repository's separate metadata directory", () => {
+  const { root, reportedCommon, otherGate } = linkedFixture(true);
+  const admin = reportedCommon(root);
+  for (const path of [admin, join(admin, "objects")])
+    expect(() => otherGate(path)).toThrow("registered project");
+});
+
+test("a malformed registered checkout also fails verification when it is the only project", () => {
+  const f = fixture("exclusive");
+  const [bound] = f.projects;
+  writeFileSync(join(bound.projectRootPath, ".git"), "gitdir: ../missing\n");
+  expect(() => projectGate(f.store.read(), bound.projectId, [bound])).toThrow("registered project");
+});
+
+function twoRepositories() {
+  const data = linkedFixture();
+  const { f, git } = data;
+  const ordinary = f.projects[1];
+  const main = ordinary.projectRootPath;
+  const sharedTree = join(f.dir, "shared-worktree");
+  git("init", main);
+  git("-C", main, "commit", "--allow-empty", "-m", "unrelated");
+  git("-C", main, "worktree", "add", "--detach", sharedTree);
+  const providers = (project: typeof ordinary, cwd: string) =>
+    projectGate(f.store.read(), project.projectId, f.projects, project.projectRootPath, cwd)?.providers;
+  return { ...data, ordinary, sharedTree, providers };
+}
+
+for (const side of ["shared", "bound"]) {
+  test(side + " workspaces cannot be nested in the other project's linked checkout", () => {
+    const { f, git, bound, linked, ordinary, sharedTree, providers, reportedCommon } = twoRepositories();
+    expect(providers(bound, linked)).toEqual(f.policy.projects[0].providers);
+    expect(providers(ordinary, sharedTree)).toEqual(f.policy.defaults.providers);
+    const project = side === "shared" ? ordinary : bound;
+    const nested = join(side === "shared" ? linked : sharedTree, "nested");
+    git("-C", project.projectRootPath, "worktree", "add", "--detach", nested);
+    expect(reportedCommon(nested)).toBe(join(project.projectRootPath, ".git"));
+    expect(() => providers(project, nested)).toThrow("registered project");
+  }, 20_000);
+}
+
+test("a protected main checkout cannot sit inside a shared worktree", () => {
+  const { f, git, sharedTree, bound, providers } = twoRepositories();
+  const root = join(sharedTree, "nested");
+  git("init", root);
+  bound.projectRootPath = f.policy.projects[0].projectRootPath = root;
+  writeFileSync(f.file, JSON.stringify(f.policy));
+  expect(() => providers(bound, root)).toThrow("registered project");
+}, 20_000);
+
+test("another registration inside a protected external checkout blocks use of that checkout", () => {
+  const { f, linked, bound, root } = linkedFixture();
+  const nested = join(linked, "nested");
+  mkdirSync(nested);
+  f.projects[1].projectRootPath = nested;
+  expect(() => projectGate(f.store.read(), bound.projectId, f.projects, root, linked)).toThrow("registered project");
 });
 
 test("account fallback hints, user exclusions, usage and hook requirements stay inside the positive list", () => {

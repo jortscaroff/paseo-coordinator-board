@@ -6,7 +6,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { dispatchProjectId, gradeSchema, projectProviderExclusions, routePolicySchema, sameRoute,
   type CatalogModel, type ProjectExcludedProviders, type RouteChoice, type RoutePolicy } from "../shared/dispatch";
 import { openNoFollowSync } from "./safe-open";
-import { existingRoot, identity, inside, overlapsBinding, pinnedRoot, requireProjectDirectory, rootOf } from "./provider-roots";
+import { bindingConflict, existingRoot, identity, inside, pinnedRoot, requireProjectDirectory, rootOf } from "./provider-roots";
 
 const invalid = "호스트 실행기 정책 파일을 확인하세요. / Check the host provider policy file.";
 export const providerDenied = "이 프로젝트의 실행기 정책에서 허용하지 않습니다. / The project provider policy does not allow this selection.";
@@ -93,17 +93,18 @@ export function projectPool(policy: ProviderPolicy, id: string, registry: Regist
   if (workspaceRoot !== undefined && rootOf(workspaceRoot) !== root) throw new Error(identity);
   const byId = policy.projects.find(p => p.projectId === id);
   const cwd = directory === undefined ? root : rootOf(directory);
+  const conflicts = bindingConflict(root, cwd);
   for (const binding of policy.projects) {
     const reserved = pinnedRoot(binding.projectRootPath);
     if (binding === byId) {
       if (root !== reserved) throw new Error(identity);
-    } else if (overlapsBinding(reserved, root) || inside(reserved, cwd)) throw new Error(identity);
+    } else if (conflicts(reserved)) throw new Error(identity);
   }
   for (const project of registry) {
     if (project.projectId === id) continue;
     const other = existingRoot(project.projectRootPath);
     if (!other) continue;
-    if (inside(other, root) || inside(other, cwd) || (byId && inside(root, other))) throw new Error(identity);
+    if (byId ? conflicts(other) : inside(other, root) || inside(other, cwd)) throw new Error(identity);
   }
   requireProjectDirectory(root, cwd);
   return byId ?? policy.defaults;

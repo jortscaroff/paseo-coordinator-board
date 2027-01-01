@@ -52,6 +52,18 @@ function checkout(directory: string, stop?: string) {
   }
 }
 
+function commonDirectory(admin: string) {
+  try {
+    const file = join(admin, "commondir");
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return admin;
+    if (!entry.isFile()) throw new Error(identity);
+    const path = readSmallText(file, 16_384).replace(/\r?\n$/, "");
+    if (!path || /[\r\n]/.test(path)) throw new Error(identity);
+    return rootOf(resolve(admin, path));
+  } catch { throw new Error(identity); }
+}
+
 // Paseo may associate an arbitrary directory with a project ID. A linked Git worktree has
 // a reciprocal entry owned by the main checkout. A copied .git pointer alone is insufficient.
 export function requireProjectDirectory(root: string, directory: string) {
@@ -63,7 +75,7 @@ export function requireProjectDirectory(root: string, directory: string) {
     const { admin } = owner;
     try {
       if (dirname(admin) === join(common, "worktrees") && pinnedRoot(common) === common &&
-          rootOf(resolve(admin, readSmallText(join(admin, "commondir"), 16_384).trimEnd())) === common &&
+          commonDirectory(admin) === common &&
           realpathSync.native(resolve(admin, readSmallText(join(admin, "gitdir"), 16_384).trimEnd())) === join(owner.root, ".git"))
         return;
     } catch { /* Missing or inconsistent worktree metadata. */ }
@@ -71,8 +83,36 @@ export function requireProjectDirectory(root: string, directory: string) {
   throw new Error(identity);
 }
 
-export function overlapsBinding(bound: string, directory: string) {
-  if (inside(bound, directory) || inside(directory, bound)) return true;
-  const owner = checkout(directory);
-  return !!owner && inside(join(bound, ".git"), owner.admin);
+// A nested marker (even a malformed repository) cannot hide an enclosing worktree.
+// Retain both pointers because Git can keep its common metadata outside the checkout.
+function ownership(directory: string) {
+  let common = join(directory, ".git");
+  const enclosing: string[] = [];
+  let owner = checkout(directory);
+  while (owner) {
+    const shared = commonDirectory(owner.admin);
+    if (owner.root === directory) common = shared;
+    enclosing.push(owner.admin, shared);
+    const parent = dirname(owner.root);
+    if (parent === owner.root) break;
+    owner = checkout(parent);
+  }
+  return { directory, common, enclosing };
+}
+
+type Ownership = ReturnType<typeof ownership>;
+
+function claims(owner: Ownership, other: Ownership) {
+  return inside(owner.directory, other.directory) || inside(owner.directory, other.common) ||
+    inside(owner.common, other.directory) || other.enclosing.some(path => inside(owner.common, path));
+}
+
+// Read the selected paths even on a one-project host. A new decision (including a retry)
+// must check the current filesystem, so the evidence stays local to this call.
+export function bindingConflict(root: string, cwd: string) {
+  const selected = (root === cwd ? [root] : [root, cwd]).map(ownership);
+  return (bound: string) => {
+    const other = ownership(bound);
+    return selected.some(target => claims(other, target) || claims(target, other));
+  };
 }
