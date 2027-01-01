@@ -5,6 +5,7 @@ import { discoverBoardSessions, withRemoteReadHost } from "./board-sessions";
 import {
   countActiveSessions, PlacementError, readHostInventory, registeredAssignmentHosts, withAssignmentHost, type HostSdk,
 } from "./host-assignment";
+import { localOnly, policyRevision, requireSamePolicy } from "./provider-policy";
 import { creationUuid, dispatchWorker, sendWorkerAssignment } from "./dispatch";
 import {
   isCurrentPlacementRecovery, maxDispatchReceipts, pruneDispatchReceipts, prunePlacementRecoveries,
@@ -49,6 +50,8 @@ export async function planWorkerPlacement(paseo: HostSdk, scope: Preferences, pr
   registered?: RegisteredHosts) {
   if (!scope.projects.includes(projectId)) throw new Error(projectRequired);
   registered ??= await registeredAssignmentHosts(paseo, scope);
+  // The host file binds local project roots. Display names and remote pairing hints confer no authority.
+  if (scope.providerPolicy) registered = registered.filter(host => host.local);
   if (!registered.length) {
     const id = localServerId(paseo, scope.coordinator);
     if (request.host || (request.expectedHostId && request.expectedHostId !== id)) throw new PlacementError("host-unknown");
@@ -101,7 +104,8 @@ export async function planWorkerPlacement(paseo: HostSdk, scope: Preferences, pr
 }
 
 function dispatchScope(scope: Preferences, coordinator: string) {
-  return { projects: scope.projects, routing: scope.routing, projectRouting: scope.projectRouting, projectExcludedProviders: scope.projectExcludedProviders,
+  return { providerPolicy: scope.providerPolicy, requireProviderPolicy: scope.requireProviderPolicy, createdCoordinator: scope.createdCoordinator,
+    projects: scope.projects, routing: scope.routing, projectRouting: scope.projectRouting, projectExcludedProviders: scope.projectExcludedProviders,
     projectConfigurations: scope.projectConfigurations,
     enforceWorkerRoutes: scope.enforceWorkerRoutes,
     coordinator, excludedProviders: scope.excludedProviders,
@@ -164,8 +168,14 @@ export class WorkerAssignment {
     const fingerprint = createHash("sha256").update(JSON.stringify({ ...task, platform: job.platform ?? "any" })).digest("hex");
     const previous = initial.dispatchReceipts[sessionId];
     const retired = !previous ? initial.dispatchTombstones[sessionId] : undefined;
-    const scope = () => dispatchScope(ownerScope(), coordinator);
+    const revision = policyRevision(initial);
+    const scope = () => {
+      const current = ownerScope();
+      requireSamePolicy(revision, current);
+      return dispatchScope(current, coordinator);
+    };
     const checkScope = (current: Preferences) => {
+      requireSamePolicy(revision, current);
       if (current.coordinator !== coordinator || !current.projects.includes(job.projectId) ||
           current.assignmentRevision !== initial.assignmentRevision || current.routingRevision !== initial.routingRevision)
         throw new PlacementError("placement-changed");
@@ -174,6 +184,14 @@ export class WorkerAssignment {
         ((retired.requestKey && retired.requestKey !== job.requestKey) ||
           (job.expectedHostId && job.expectedHostId !== retired.serverId)))) throw new Error(keyConflict);
     const registered = await registeredAssignmentHosts(paseo, initial);
+    if (initial.providerPolicy) {
+      const id = registered.find(host => host.local)?.id ?? localServerId(paseo, coordinator);
+      if (previous && (previous.remote || previous.location.serverId !== id || previous.projectId !== job.projectId ||
+          previous.sourceProjectId !== job.projectId || previous.workspaceId !== job.workspaceId ||
+          (previous.requestKey && previous.requestKey !== job.requestKey))) throw new Error(localOnly);
+      if ((retired && retired.serverId !== id) || (job.expectedHostId && job.expectedHostId !== id)) throw new Error(localOnly);
+      checkScope(ownerScope());
+    }
     const localTarget = {
       projectId: job.projectId,
       beforeCreate: async () => {
@@ -223,6 +241,7 @@ export class WorkerAssignment {
       limit = initial.assignmentHosts[planned.location.serverId]?.limit ?? null;
     }
 
+    if (initial.providerPolicy && receipt.remote) throw new Error(localOnly);
     if (wait && receipt.remote)
       throw new Error("배정과 함께 대기하려면 로컬 작업자를 선택하세요. / Assignment waits require a local worker.");
     try {

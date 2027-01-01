@@ -1,5 +1,6 @@
 import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { verifyCurrentCoordinator } from "./provider-guard";
 import { ConversationReader, usesConversationEvidence } from "./conversation";
 import { managedSessions, isCurrentMembership } from "./session-links";
 import { discoverBoardSessions } from "./board-sessions";
@@ -25,6 +26,7 @@ export async function managedRowsForCoordinator(paseo: PluginHandlerContext["pas
     if (scope.pendingCoordinator?.id === caller && scope.coordinator !== caller) throw new Error(notDesignatedYet);
     throw new Error("코디네이터 지정이 해제되었습니다.");
   }
+  if (scope.providerPolicy) await verifyCurrentCoordinator(paseo, prefs, caller);
   return managed;
 }
 
@@ -121,7 +123,13 @@ export function attachCoordinatorTools(server: Pick<PluginServerContext, "addHoo
   });
   // Every board tool is also an action. The guide and the action tool are how a running conversation
   // reaches what the board added after it loaded its tool definitions.
-  const named: CoordinatorTool[] = [read, write, ...additionalTools];
+  const named: CoordinatorTool[] = [read, write, ...additionalTools].map((tool): CoordinatorTool => ({
+    ...tool,
+    async execute(input, context) {
+      if (prefs.read().providerPolicy) await verifyCurrentCoordinator(context.paseo, prefs, context.agent.id);
+      return tool.execute(input, context);
+    },
+  }));
   const actions = boardActions(named);
   const revision = guideRevision(actions);
   const defined = [...named.filter(tool => !tool.actionOnly),
@@ -129,8 +137,9 @@ export function attachCoordinatorTools(server: Pick<PluginServerContext, "addHoo
   stamps?.serve(defined, revision);
   const tools = stamps ? defined.map(tool => stampingTool(tool, stamps)) : defined;
   return server.addHook("agent.open.before", async ({ request }) => {
+    if (request.purpose !== "interactive") return;
     const scope = prefs.read();
-    if (request.purpose === "interactive" && (scope.coordinator === request.agentId || scope.pendingCoordinator?.id === request.agentId)) {
+    if (scope.coordinator === request.agentId || scope.pendingCoordinator?.id === request.agentId) {
       return { ...request, tools: [...request.tools, ...tools] };
     }
   });

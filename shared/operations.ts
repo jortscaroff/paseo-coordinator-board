@@ -14,6 +14,7 @@ export const operationState = defineRpc({
     catalog: z.array(catalogModelSchema),
     providers: z.array(providerEntrySchema),
     workerModeOverrides: z.record(workerModeProvider, z.string()).optional(),
+    providerPolicyActive: z.literal(true).optional(),
     enforceWorkerRoutes: z.literal(true).optional(),
     requireFullWorkerAccess: z.literal(true).optional(),
     usage: z.array(accountUsage).optional(), displayUsage: z.array(accountUsage).optional(), usageRouting: z.boolean().optional(),

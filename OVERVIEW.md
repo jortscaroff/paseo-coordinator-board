@@ -171,6 +171,38 @@ The coordinator uses `read_board_conversation` to read managed sessions (the lis
 The host stores project selections, session links, judgments, delivery receipts and notes in its local plugin data. Opening the board does not start a model. When you send a message, the receiving session uses its provider under your existing plan. [한국어 사용 안내](README.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 
+### Reserve providers for a project
+
+This optional policy belongs to one host. Keep it in the Board's private plugin data directory beside `scope.json`. Never put credentials or host configuration in a checkout. Without the file and the requirement flag the existing routing rules continue to apply.
+
+1. Verify the exact project ID and canonical absolute root against the host's current project list. Verify which account each provider ID runs. Two providers can use the same adapter and different billing.
+2. With the Board stopped, back up the preferences and prepare `provider-policy.json` using the host's path syntax and registered providers. This example uses fictional values.
+3. Set `"requireProviderPolicy": true` in the existing `scope.json` before restarting. Keep both files private. A normal settings write also records this flag when the file exists. A missing required file or invalid policy blocks routing. Restore a valid file to recover.
+
+```json
+{
+  "version": 1,
+  "defaults": { "providers": ["shared-runner"] },
+  "projects": [{
+    "projectId": "project-alpha",
+    "projectRootPath": "/example/project-alpha",
+    "providers": ["dedicated-a", "dedicated-b"],
+    "fallbacks": {
+      "C": [
+        { "provider": "dedicated-a", "model": "sample", "effort": null },
+        { "provider": "dedicated-b", "model": "sample", "effort": null }
+      ]
+    }
+  }]
+}
+```
+
+Each provider ID may belong to only one list. A newly registered project uses `defaults`. An unknown ID, reused root, moved project or ambiguous registration fails verification. Recheck both fields before changing a binding. Host and project exclusions can narrow a list. Enable every intended provider on the host. An active preset supplies its own grades, and missing grades inherit the Board order. The policy keeps permitted candidates in order and appends the reviewed `fallbacks` up to the twelve-candidate limit. With no saved candidates the Board recommends only within the permitted catalog. If the saved list is exhausted, keep the grade and report the blocker.
+
+M coordinates and verifies across the entire selection. Select only projects that share an eligible M provider. Grade workers independently by their hardest decision. A covers system-wide tradeoffs, B covers interactions and recovery, C covers bounded changes, and D covers prescribed steps. Plan with an explicit project ID in the current turn. Manual choices, account substitution, usage routing, hooks and retries use the same limits. Strict assignments stay local because remote project names and pairing hints cannot establish this host's binding. The Board checks the live worker before sending its first instruction. Retry the same task with the same key and original account. An old inline request or unavailable original provider requires manual reconciliation before starting new work.
+
+This policy trusts the host's provider definitions and project registry. It cannot verify an external provider's billing or restrict a standalone CLI.
+
 ## Kanban and decision records
 
 Below **My decisions** and **Recent decision activity**, a **Work** section groups saved tasks (stored in a separate `tasks.json` file) alongside unlinked open pull requests (with their linked local and remote sessions and active decision count), assigned work sessions without an open PR, and pull requests merged or closed within the last 7 days into five statuses: **In Progress**, **For Review**, **Queued**, **Done**, and **Canceled**. **For Review** is reserved for items waiting on a person (merge-ready or review-ready PRs, sessions waiting on a permission or reply, or items with an active decision card). CI failures, merge conflicts, requested changes, and error-stopped sessions stay in **In Progress** with a **Blocked** badge. You can create and edit tasks directly in the UI, organize one-level parent and child tasks (with automatic parent status rollup and `done/total` progress), convert any session card, PR card, or discovered row with **Create task**, and bulk-import unlinked open PRs from **Settings → Tasks · Import open pull requests**. **Done** and **Canceled** start collapsed. Project filters apply to **My decisions**, **Recent decision activity**, **Work**, and **Session progress** together.

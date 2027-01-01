@@ -27,6 +27,8 @@ import {
   resolveRoute,
   validateCandidates,
 } from "./dispatch";
+import { coordinatorGate, policyCatalog, policyRevision, policyRoutes, projectGate, projectPool, projectRegistry,
+  requireProvider, requireSamePolicy, settingsGate } from "./provider-policy";
 import { CoordinatorLifecycle } from "./lifecycle";
 import { readAssignmentPolicy, type OpenCards } from "./coordinator-bootstrap";
 import { AssignmentPlanViews, assignmentPlanTrace, compactAssignmentSessions } from "./assignment-plan";
@@ -44,6 +46,7 @@ import { WorkerAssignment } from "./worker-assignment";
 const routingChanged = "다른 화면에서 배정표가 바뀌었습니다. 새로 고친 뒤 다시 선택하세요. / Routing changed on another screen. Refresh and try again.";
 
 const gradingInstructions = [
+  "M is the coordinator. Assign A through D to workers.",
   "Grade the hardest unresolved decision, including verification and authorized follow-up.",
   "D: prescribed execution. C: bounded decisions with settled scope and acceptance.",
   "B: decisions about interactions such as ownership, ordering, concurrency, or failure.",
@@ -51,6 +54,7 @@ const gradingInstructions = [
   "Reassess when the remaining decisions change. Explain the grade and acceptance evidence in the worker brief.",
   "Use the project's planned route for that grade unless the human explicitly requests an override.",
   "If no eligible route exists, report the blocker and keep the grade. Check the returned grade and route after dispatch.",
+  "M은 조정과 검증을 담당합니다. 작업자는 별도로 등급을 정합니다.",
   "검증과 승인된 후속 작업을 포함해 남은 결정 중 가장 어려운 것으로 등급을 정합니다.",
   "D는 정해진 절차의 실행, C는 범위와 완료 조건이 정해진 결정, B는 구성 요소 간 상호 작용에 관한 결정, A는 충돌하는 제약이나 중대한 실패 가능성이 있는 시스템 수준의 결정입니다.",
   "남은 결정이 바뀌면 재평가하고 작업 지시에 등급의 근거와 완료 증거를 적습니다.",
@@ -74,8 +78,11 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
   function finishTurn(coordinator: string) {
     if (turnPlans?.coordinator === coordinator) turnPlans = undefined;
   }
+  function planRevision(instructions?: string, providers?: string) {
+    return providers ? JSON.stringify([instructions, providers]) : instructions ?? null;
+  }
   function requireCurrentPlan(coordinator: string, project: string) {
-    const revision = readAssignmentPolicy(store.directory)?.revision ?? null;
+    const revision = planRevision(readAssignmentPolicy(store.directory)?.revision, policyRevision(store.read()));
     const seen = turnPlans?.coordinator === coordinator ? turnPlans.policies.get(project) : undefined;
     if ((seen ?? null) !== revision) throw new Error(freshPlanRequired);
   }
@@ -94,9 +101,10 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
   }
   async function findRoutingProject(paseo: PluginHandlerContext["paseo"], projectId: string) {
     requireManagedProject(store.read().projects, projectId);
-    const project = (await paseo.projects.list()).projects.find(project => project.projectId === projectId);
+    const registry = (await paseo.projects.list()).projects;
+    const project = registry.find(project => project.projectId === projectId);
     if (!project) throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
-    return project;
+    return { project, registry };
   }
   function register(server: PluginServerContext) {
     registerDispatchHosts(server, store, invalidate);
@@ -125,21 +133,32 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
     server.handle(operationState, async ({ view }, { paseo }) => {
       const settings = view !== "setup";
       const initial = store.read();
-      const needUsage = settings || (initial.usageRouting && !initial.routing.M);
+      const registry = initial.providerPolicy ? await projectRegistry(paseo) : [];
+      const visible = settingsGate(initial, registry);
+      const gate = initial.projects.length ? coordinatorGate(initial, registry, settings) : visible;
+      const needUsage = settings || (initial.usageRouting && !policyRoutes(initial.routing, gate).M);
       const [directory, usage, projectList] = await Promise.all([
-        readProviderDirectory(paseo, undefined, settings, true, initial.requireFullWorkerAccess),
+        readProviderDirectory(paseo, undefined, settings, true, initial.requireFullWorkerAccess, settings ? visible : gate),
         needUsage ? readAccountUsage(paseo) : undefined,
         settings ? paseo.projects.list().catch(() => null) : undefined,
       ]);
       // The host file adds display-only cards and reset passes. Routing uses Paseo's usage.
       const host = settings ? await readDisplayUsage(store.directory, directory.providers, usage ?? []) : null;
-      const scope = settings ? store.read() : initial;
+      const scope = settings || initial.providerPolicy ? store.read() : initial;
+      requireSamePolicy(policyRevision(initial), scope);
       const routingProjects = projectList?.projects
         .filter(project => scope.projects.includes(project.projectId))
         .map(project => ({ id: project.projectId, title: project.projectCustomName || project.projectDisplayName, path: project.projectRootPath }));
       const routingIds = new Set(routingProjects?.map(project => project.id));
-      const catalog = includedCatalog(directory.catalog, scope.excludedProviders);
-      const coordinator = resolveRoute("M", scope.routing, catalog, false, scope.usageRouting ? usage : []);
+      const catalog = includedCatalog(directory.catalog, scope.excludedProviders).map(model =>
+        gate && !gate.providers.includes(model.provider) ? { ...model, coordinatorMode: null } : model);
+      const routing = policyRoutes(scope.routing, visible);
+      if (gate) {
+        const m = policyRoutes(scope.routing, gate).M;
+        if (m) routing.M = m;
+        else delete routing.M;
+      }
+      const coordinator = resolveRoute("M", routing, policyCatalog(catalog, gate), false, scope.usageRouting ? usage : []);
       const current = settings && scope.coordinator
         ? (await paseo.agents.ref(scope.coordinator).refresh().catch(() => null))?.agent : null;
       return {
@@ -152,7 +171,11 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         ...(routingProjects && { routingProjects,
           projectRouting: Object.fromEntries(routingProjects.flatMap(({ id }) => {
             const routes = projectRouteOverrides(scope.projectRouting, id, scope.projectConfigurations);
-            return routes && Object.keys(routes).length ? [[id, routes]] : [];
+            if (!routes || !Object.keys(routes).length) return [];
+            if (!scope.providerPolicy) return [[id, routes]];
+            const filtered = policyRoutes(routes, projectGate(scope, id, registry));
+            // An absent grade still inherits the board's saved order ahead of host fallbacks.
+            return [[id, Object.fromEntries(Object.entries(filtered).filter(([grade]) => Object.hasOwn(routes, grade)))]];
           })),
           projectConfigurations: Object.fromEntries(Object.entries(scope.projectConfigurations)
             .filter(([id]) => routingIds.has(id))
@@ -164,7 +187,8 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         }),
         providers: directory.providers.map(p => ({ ...p, included: !scope.excludedProviders.includes(p.id) })),
         catalog, coordinatorMode: catalog.find(m => m.provider === coordinator?.provider)?.coordinatorMode ?? null,
-        routing: scope.routing, revision: scope.routingRevision,
+        routing, revision: scope.routingRevision,
+        ...(scope.providerPolicy && { providerPolicyActive: true as const }),
       };
     });
     server.handle(setUsageRouting, input => {
@@ -180,6 +204,9 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
     server.handle(setWorkerMode, async (input, { paseo }) => {
       const fullAccessRequired = "이 호스트는 작업자에게 전체 접근 권한을 요구합니다. / This host requires Full Access for workers.";
       if (store.read().requireFullWorkerAccess) throw new Error(fullAccessRequired);
+      const initial = store.read();
+      if (input.modeId && initial.providerPolicy)
+        requireProvider(settingsGate(initial, await projectRegistry(paseo)), input.provider);
       if (input.modeId) await requireWorkerMode(paseo, input.provider, input.modeId);
       store.change(scope => {
         if (scope.requireFullWorkerAccess) throw new Error(fullAccessRequired);
@@ -197,7 +224,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       if (projectId) requireManagedProject(store.read().projects, projectId);
       const [providers, projectList] = await Promise.all([
         readProviderAvailability(paseo),
-        projectId ? paseo.projects.list() : undefined,
+        projectId || store.read().providerPolicy ? paseo.projects.list() : undefined,
       ]);
       if (projectId && !projectList?.projects.some(p => p.projectId === projectId))
         throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
@@ -207,6 +234,10 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         if (scope.routingRevision !== expectedRevision)
           throw new Error("다른 화면에서 배정 설정이 바뀌었습니다. 새로 고친 뒤 다시 선택하세요.");
         if (projectId) requireManagedProject(scope.projects, projectId);
+        if (included && scope.providerPolicy) {
+          const registry = projectList?.projects ?? [];
+          requireProvider(projectId ? projectPool(scope.providerPolicy, projectId, registry) : settingsGate(scope, registry), provider);
+        }
         const excluded = projectId ? projectProviderExclusions(scope.projectExcludedProviders, projectId) : scope.excludedProviders;
         const wasIncluded = !excluded.includes(provider);
         if (wasIncluded === included) return;
@@ -224,11 +255,14 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
     });
     server.handle(updateRouting, async (input, { paseo }) => {
       const projectId = "projectId" in input ? input.projectId : undefined;
-      if (projectId) requireManagedProject(store.read().projects, projectId);
-      const [catalog, projectList] = await Promise.all([
-        input.candidates.length ? readCatalog(paseo, undefined, input.grade === "M") : [],
-        projectId ? paseo.projects.list() : undefined,
-      ]);
+      const initial = store.read();
+      if (projectId) requireManagedProject(initial.projects, projectId);
+      const projectList = projectId || initial.providerPolicy ? await paseo.projects.list() : undefined;
+      const registry = projectList?.projects ?? [];
+      const gate = projectId ? projectGate(initial, projectId, registry) :
+        input.grade === "M" && initial.projects.length ? coordinatorGate(initial, registry, true) : settingsGate(initial, registry);
+      for (const candidate of input.candidates) requireProvider(gate, candidate.provider);
+      const catalog = input.candidates.length ? await readCatalog(paseo, undefined, input.grade === "M", false, gate) : [];
       if (projectId && !projectList?.projects.some(p => p.projectId === projectId))
         throw new Error("이 호스트에서 프로젝트를 찾을 수 없습니다. / Project not found on this host.");
       store.change((scope) => {
@@ -237,6 +271,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         if (candidates.length) {
           const policy = projectId ? routingForProject(scope.routing, scope.projectRouting, projectId, scope.projectConfigurations) : scope.routing;
           const projectExclusions = projectProviderExclusions(scope.projectExcludedProviders, projectId);
+          requireSamePolicy(policyRevision(initial), scope);
           validateCandidates(grade, candidates, includedCatalog(catalog, scope.excludedProviders, projectExclusions), policy[grade]);
         }
         if ("projectId" in input) {
@@ -256,13 +291,15 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       return { ok: true };
     });
     server.handle(workerModelSpeedOptions, async ({ projectId, model }, { paseo }) => {
-      const project = await findRoutingProject(paseo, projectId);
+      const { project, registry } = await findRoutingProject(paseo, projectId);
+      requireProvider(projectGate(store.read(), projectId, registry), model.provider);
       const tiers = await readWorkerSpeedTiers(paseo, model, project.projectRootPath);
       return { speeds: modelSpeedTierSchema.options.filter(speed => !!tiers?.[speed]) };
     });
     server.handle(changeProjectConfiguration, async (input, { paseo }) => {
       const { projectId, expectedRevision } = input;
-      const project = await findRoutingProject(paseo, projectId);
+      const { project, registry } = await findRoutingProject(paseo, projectId);
+      if (input.action === "set-model-speed" && input.speed) requireProvider(projectGate(store.read(), projectId, registry), input.model.provider);
       if (input.action === "set-model-speed" && input.speed && input.speed !== "provider-default") {
         const tiers = await readWorkerSpeedTiers(paseo, input.model, project.projectRootPath);
         if (!tiers?.[input.speed])
@@ -316,17 +353,24 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const initial = store.read();
       // A model the person picked is not second-guessed by the saved order or by account usage.
       const picked = input.selection !== undefined;
-      const unsaved = initial.usageRouting && !initial.routing.M;
+      const registry = initial.providerPolicy ? await projectRegistry(paseo) : [];
+      const initialGate = coordinatorGate(initial, registry);
+      requireProvider(initialGate, input.expectedRoute.provider);
+      const unsaved = initial.usageRouting && !policyRoutes(initial.routing, initialGate).M;
       const checkUsage = !picked && unsaved;
       // A remembered pick keeps the board's own recommendation as its fallback, and that recommendation follows usage.
-      const [catalog,usage] = await Promise.all([readCatalog(paseo, undefined, true),
+      const [catalog,usage] = await Promise.all([readCatalog(paseo, undefined, true, false, initialGate),
         checkUsage || (unsaved && input.selection === "default") ? readAccountUsage(paseo) : []]);
       const verifyRoute = (scope: ReturnType<typeof store.read>) => {
-        const allowed = includedCatalog(catalog, scope.excludedProviders);
+        requireSamePolicy(policyRevision(initial), scope);
+        const gate = coordinatorGate(scope, registry);
+        requireProvider(gate, input.expectedRoute.provider);
+        const allowed = policyCatalog(includedCatalog(catalog, scope.excludedProviders), gate);
         // It still has to pass the rules for a new M candidate: in the catalog, on a provider with a coordinator mode.
         if (picked) return validateCandidates("M", [input.expectedRoute], allowed);
-        const route = resolveRoute("M", scope.routing, allowed, false, scope.usageRouting ? usage : []);
-        if (checkUsage !== (scope.usageRouting && !scope.routing.M) || !route || !sameRoute(route, input.expectedRoute))
+        const routing = policyRoutes(scope.routing, gate);
+        const route = resolveRoute("M", routing, allowed, false, scope.usageRouting ? usage : []);
+        if (checkUsage !== (scope.usageRouting && !routing.M) || !route || !sameRoute(route, input.expectedRoute))
           throw new Error("코디네이터 모델 또는 권한 모드가 바뀌었습니다. 설정을 새로 고쳐 주세요.");
       };
       verifyRoute(store.read());
@@ -354,6 +398,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
           const created = scope.createdCoordinator;
           if (scope.coordinator !== result.sessionId || created?.id !== result.sessionId ||
               created.config.provider !== config.provider || created.config.thinkingOptionId !== config.thinkingOptionId) return;
+          requireProvider(coordinatorGate(scope, registry), route.provider);
           saved = true;
           if (scope.routing.M?.[0] && sameRoute(scope.routing.M[0], route)) return;
           // Earlier candidates stay as fallbacks. With none saved, the model the board recommended until now becomes the fallback.
@@ -433,13 +478,16 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         managedRowsForCoordinator(paseo, store, agent.id),
         paseo.projects.list(),
       ]);
+      requireSamePolicy(policyRevision(first), ownerScope(agent.id));
+      const planGate = settingsGate(first, projectList.projects);
       const [catalog, workspaces, usage] = await withAssignmentHost(paseo, placement?.serverId, sdk => Promise.all([
-        readCatalog(sdk, undefined, false, first.requireFullWorkerAccess),
+        readCatalog(sdk, undefined, false, first.requireFullWorkerAccess, planGate),
         placement ? placement.workspaces : readManagedWorkspaces(sdk, selectedProject ? [selectedProject] : first.projects),
         first.usageRouting ? readAccountUsage(sdk) : [],
       ]));
       const trace = incremental ? await assignmentPlanTrace(paseo, agent.id) : null;
       const latest = ownerScope(agent.id);
+      requireSamePolicy(policyRevision(first), latest);
       if (latest.requireFullWorkerAccess !== first.requireFullWorkerAccess ||
         (selectedProject && (latest.assignmentRevision !== first.assignmentRevision || !latest.projects.includes(selectedProject))))
         throw new Error("호스트 설정이 바뀌었습니다. 배정 미리보기를 다시 확인해 주세요. / Host settings changed. Preview the assignment again.");
@@ -448,8 +496,9 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const projects = projectList.projects
         .filter((p) => selected(p.projectId))
         .map((p) => {
-          const policy = routingForProject(latest.routing, latest.projectRouting, p.projectId, latest.projectConfigurations);
-          const projectCatalog = includedCatalog(hostCatalog, projectProviderExclusions(latest.projectExcludedProviders, p.projectId));
+          const gate = projectGate(latest, p.projectId, projectList.projects);
+          const policy = policyRoutes(routingForProject(latest.routing, latest.projectRouting, p.projectId, latest.projectConfigurations), gate);
+          const projectCatalog = policyCatalog(includedCatalog(hostCatalog, projectProviderExclusions(latest.projectExcludedProviders, p.projectId)), gate);
           const routes = workerGradeSchema.options.map(grade => {
             const route = resolveRoute(grade, policy, projectCatalog, needsHooks, latest.usageRouting ? usage : []);
             const expectedModeId = route ? (latest.requireFullWorkerAccess
@@ -481,7 +530,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const shared = commonRoutes && projects.every(project => JSON.stringify(project.routes) === signature);
       const policy = readAssignmentPolicy(store.directory);
       if ((selectedProject || incremental) && turnPlans !== currentTurn) throw new Error(freshPlanRequired);
-      if (selectedProject) currentTurn.policies.set(selectedProject, policy?.revision ?? null);
+      if (selectedProject) currentTurn.policies.set(selectedProject, planRevision(policy?.revision, policyRevision(latest)));
       const data = {
         // Some model clients truncate the middle of long results. Keep routing at the front and host policy at the end.
         projects,
@@ -490,6 +539,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
         ...(placement && { location: placement.location, reason: placement.explanation }),
         gradingInstructions: gradingInstructions + (latest.enforceWorkerRoutes ?
           "\n프로젝트별 등급 경로를 그대로 사용하세요. / Use the planned grade route for this project. Omit job.routeSource. Overrides are disabled." : "") +
+          (latest.providerPolicy ? "\n실행기 정책은 변경할 수 없습니다. / Local only. Never bypass provider policy, even for overrides or retries." : "") +
           (latest.requireFullWorkerAccess ? "\n" +
           "작업자는 assign_board_worker로 시작하세요. 대상 호스트에서 전체 접근 권한을 확인할 수 없으면 배정할 수 없습니다. / Start workers through assign_board_worker. Dispatch requires verified Full Access on the destination host." : ""),
         sessions,
@@ -500,7 +550,7 @@ export function createOperations(store: PreferenceStore, operatingRoot: string, 
       const selector = JSON.stringify([agent.id, selectedProject, !!needsHooks, platform, host, sessionView]);
       const scope = createHash("sha256").update(JSON.stringify([
         [...latest.projects].sort(), [...plannedProjectIds].sort(), latest.assignmentRevision, latest.routingRevision,
-        placement?.location.serverId, placement?.sourceProjectId, policy?.revision,
+        placement?.location.serverId, placement?.sourceProjectId, policy?.revision, policyRevision(latest),
       ])).digest("hex");
       return { text: views.render({ selector, scope, order, trace, baseRevision: incremental.baseRevision, plan: data }) };
     },
