@@ -6,6 +6,7 @@ import { coordinatorTool } from "./board-guide";
 import { canReceiveBoardInput } from "./discovery";
 import type { JudgeReason } from "./open-questions";
 import type { Preferences, PreferenceStore } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 
 type Sdk = PluginHandlerContext["paseo"];
 const sender = "plugin:coordinator-board";
@@ -92,10 +93,10 @@ export class QuestionNotices {
   private running = false;
   constructor(private store: PreferenceStore) {}
 
-  async deliver(sdk: Pick<Sdk, "agents">, now = Date.now()): Promise<"sent" | "waiting" | "spaced" | "nothing" | "unavailable"> {
+  async deliver(sdk: Sdk, now = Date.now()): Promise<"sent" | "waiting" | "spaced" | "nothing" | "unavailable"> {
     const scope = this.store.read();
     const coordinator = scope.coordinator;
-    const due = questionsToJudge(scope, now);
+    let due = questionsToJudge(scope, now);
     if (!coordinator || !due.length) return "nothing";
     const last = scope.judgmentNotice;
     if (last?.coordinator === coordinator && now - Date.parse(last.at) < NOTICE_SPACING_MS) return "spaced";
@@ -107,6 +108,12 @@ export class QuestionNotices {
       if (!agent || agent.id !== coordinator || agent.archivedAt || agent.internal || agent.status === "closed" || agent.status === "error") return "unavailable";
       // A coordinator waiting on a permission request would lose it to any message.
       if (!canReceiveBoardInput(agent, false)) return "waiting";
+      if (this.store.read().providerPolicy) {
+        try { await verifyBoardRecipient(sdk, this.store, coordinator, { coordinator: true }); }
+        catch { return "unavailable"; }
+        due = questionsToJudge(this.store.read(), now);
+        if (!due.length) return "nothing";
+      }
       if (this.store.read().coordinator !== coordinator) return "unavailable";
       const first = due.filter(entry => !entry.again);
       const again = !first.length;

@@ -17,6 +17,7 @@ import type { SessionRow, Note } from "../shared/contract";
 import type { Evidence } from "./conversation";
 import { isCurrentMembership, managedSessions } from "./session-links";
 import { canTakePersonInput, discoverSessions, permissionVersion } from "./discovery";
+import { verifyBoardRecipient } from "./provider-guard";
 import { isManagedCoordinator } from "./preferences";
 import { discoverBoardSessions } from "./board-sessions";
 import { withAssignmentHost } from "./host-assignment";
@@ -235,6 +236,12 @@ export class ClarificationSender {
         const operating = scopeNow.coordinator === input.recipientId && isManagedCoordinator(scopeNow, input.recipientId) &&
           rows.some(r => r.id === input.recipientId);
         if (!visible && !operating) throw Error(changed);
+      }
+      if (this.store.read().providerPolicy) {
+        await verifyBoardRecipient(sdk, this.store, input.recipientId, {
+          projectId: input.card.projectId ?? original?.projectId ?? recipient?.projectId, serverId,
+          ...(target.recipientId === view.coordinator && { coordinator: true }),
+        });
       }
       if (!this.isCurrentRecord(input.card, view)) throw Error(changed);
       const text = body(input, target);

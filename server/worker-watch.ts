@@ -33,6 +33,8 @@ const parentHostLabel = "paseo.parent-server-id";
 const empty = (state: WorkerWatchResult["state"]): WorkerWatchResult => ({ state, checked: 0, notified: 0 });
 
 function watchedScope(scope: Preferences, input: WorkerWatchInput): WatchScope | null {
+  // This monitor and its capacity recovery callback handle paired remote hosts only.
+  if (scope.providerPolicy) return null;
   const host = scope.assignmentHosts[input.serverId];
   const coordinatorId = scope.coordinator;
   const sourceProjectId = host?.pairs[input.projectId];

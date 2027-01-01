@@ -14,6 +14,7 @@ import type { Evidence } from "./conversation";
 import { REPLY_MAY_BE } from "./decision-message";
 import { canReceiveBoardInput } from "./discovery";
 import type { PreferenceStore, Preferences } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 import { describePhotos, readLocalPhoto, removeLocalPhotos, saveLocalPhotos } from "./reply-photos";
 import { canChangeQueue, type QueueAction, type QueueView } from "../shared/busy-delivery";
 import type { WorkImage } from "../shared/work-images";
@@ -199,6 +200,10 @@ export class PullChangeRequests {
       return true;
     };
     try {
+      if (this.store.read().providerPolicy)
+        await verifyBoardRecipient(sdk, this.store, recipient.id, {
+          projectId: input.projectId, ...(recipient.coordinator && { coordinator: true }),
+        });
       // A waiting request keeps its photos on the host until it goes out.
       if (!(ready ? write() : saveLocalPhotos(this.queuePhotos, messageId, input.images ?? [], write))) return { status: "changed" };
     } catch { return { status: "changed" }; }
@@ -255,6 +260,13 @@ export class PullChangeRequests {
     try { agent = (await handle.refresh())?.agent; } catch { return; }
     if (gone(agent, request.recipientId)) return stop();
     if (!canReceiveBoardInput(agent!, true)) return;
+    if (this.store.read().providerPolicy) {
+      try {
+        await verifyBoardRecipient(sdk, this.store, request.recipientId, {
+          projectId: request.projectId, ...(request.coordinator && { coordinator: true }),
+        });
+      } catch { return stop(); }
+    }
     const images: WorkImage[] = [];
     for (const [index, photo] of request.queue!.photos.entries()) {
       const image = readLocalPhoto(this.queuePhotos, request.messageId, index, photo);
@@ -267,7 +279,8 @@ export class PullChangeRequests {
     this.store.change(current => {
       const record = own(current.pullChangeRequests, key);
       // The person may have cancelled or held it while the board was looking.
-      if (!record || record.messageId !== request.messageId || record.status !== "queued" || record.withdrawnAt ||
+      if (!current.projects.includes(request.projectId) || current.coordinator !== view.coordinator ||
+          !record || record.messageId !== request.messageId || record.status !== "queued" || record.withdrawnAt ||
           !record.queue || record.queue.stopped || record.queue.parallel === "held") return;
       if (images.length) this.sessionPhotos.save(request.recipientId, request.messageId, images);
       record.status = "pending"; record.messageHash = hash(text); record.at = new Date(this.now()).toISOString();

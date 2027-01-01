@@ -70,7 +70,7 @@ export async function discoverBoardSessions(paseo: HostSdk, prefs: PreferenceSto
         row.lane !== "running" && !row.nativePending) inactive?.set(id, { receipt });
   }
 
-  const selected = receipts.filter(([id, receipt]) => receipt.remote && !localById.has(id) &&
+  const selected = receipts.filter(([id, receipt]) => !scope.providerPolicy && receipt.remote && !localById.has(id) &&
     (!reserveSlot || receipt.delivered) && (!targets || targets.has(id)));
   const hosts = selected.length ? await remoteRead(() => registeredAssignmentHosts(paseo, scope), timeoutMs).catch(() => []) : [];
   const remotes = await Promise.all(hosts.filter(host => !host.local && host.online).map(async host => {

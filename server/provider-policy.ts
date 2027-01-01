@@ -1,14 +1,14 @@
-import { closeSync, fstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { closeSync, fstatSync, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { dispatchProjectId, gradeSchema, projectProviderExclusions, routePolicySchema, sameRoute,
   type CatalogModel, type ProjectExcludedProviders, type RouteChoice, type RoutePolicy } from "../shared/dispatch";
 import { openNoFollowSync } from "./safe-open";
+import { bindingConflict, existingRoot, identity, inside, pinnedRoot, requireProjectDirectory, rootOf } from "./provider-roots";
 
 const invalid = "호스트 실행기 정책 파일을 확인하세요. / Check the host provider policy file.";
-const identity = "프로젝트 등록과 실제 경로를 확인하세요. / Could not verify the registered project and its root.";
 export const providerDenied = "이 프로젝트의 실행기 정책에서 허용하지 않습니다. / The project provider policy does not allow this selection.";
 export const policyChanged = "실행기 정책이나 관리 범위가 바뀌었습니다. / Provider policy or project scope changed. Refresh the plan.";
 export const localOnly = "실행기 정책 적용 시 로컬 배정만 가능합니다. / Provider policy requires a local assignment.";
@@ -38,6 +38,7 @@ export const providerPolicySchema = z.strictObject({
 export type ProviderPolicy = z.infer<typeof providerPolicySchema>;
 export type PolicyScope = {
   projects: string[]; coordinator: string | null; requireProviderPolicy?: true; providerPolicy?: ProviderPolicy;
+  operatingRoot?: string;
   excludedProviders: string[]; projectExcludedProviders?: ProjectExcludedProviders;
 };
 export type Registry = readonly { projectId: string; projectRootPath: string }[];
@@ -80,18 +81,6 @@ export async function projectRegistry(paseo: Sdk): Promise<Registry> {
   throw new Error(identity);
 }
 
-function rootOf(path: string) {
-  try {
-    if (isAbsolute(path) && statSync(path).isDirectory()) return realpathSync.native(path);
-  } catch { /* Missing and unreadable roots are both unverified. */ }
-  throw new Error(identity);
-}
-
-function inside(root: string, directory: string) {
-  const path = relative(root, directory);
-  return path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path);
-}
-
 export function requireWorkspaceDirectory(workspace: string, cwd: string) {
   if (!inside(rootOf(workspace), rootOf(cwd))) throw new Error(providerDenied);
 }
@@ -104,12 +93,20 @@ export function projectPool(policy: ProviderPolicy, id: string, registry: Regist
   if (workspaceRoot !== undefined && rootOf(workspaceRoot) !== root) throw new Error(identity);
   const byId = policy.projects.find(p => p.projectId === id);
   const cwd = directory === undefined ? root : rootOf(directory);
-  const byRoot = policy.projects.filter(p => {
-    const reserved = rootOf(p.projectRootPath);
-    if (p !== byId && (inside(reserved, root) || inside(reserved, cwd))) throw new Error(identity);
-    return reserved === root;
-  });
-  if (byRoot.length > 1 || byId !== byRoot[0]) throw new Error(identity);
+  const conflicts = bindingConflict(root, cwd);
+  for (const binding of policy.projects) {
+    const reserved = pinnedRoot(binding.projectRootPath);
+    if (binding === byId) {
+      if (root !== reserved) throw new Error(identity);
+    } else if (conflicts(reserved)) throw new Error(identity);
+  }
+  for (const project of registry) {
+    if (project.projectId === id) continue;
+    const other = existingRoot(project.projectRootPath);
+    if (!other) continue;
+    if (byId ? conflicts(other) : inside(other, root) || inside(other, cwd)) throw new Error(identity);
+  }
+  requireProjectDirectory(root, cwd);
   return byId ?? policy.defaults;
 }
 

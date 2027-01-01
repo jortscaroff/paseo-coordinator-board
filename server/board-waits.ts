@@ -9,6 +9,7 @@ import { BoardWaitStore, pending, type Signal, type WaitRecord } from "./board-w
 import { creationUuid, hasSourcedMessage } from "./dispatch";
 import { canReceiveBoardInput } from "./discovery";
 import type { PreferenceStore } from "./preferences";
+import { verifyBoardRecipient } from "./provider-guard";
 import type { ProjectPullRequests } from "./prs";
 
 type Sdk = PluginHandlerContext["paseo"];
@@ -398,7 +399,10 @@ export class BoardWaits {
           return;
         }
       }
-      if (!(await ready()) || !this.allowed(row)) return;
+      if (!(await ready())) return;
+      if (this.prefs.read().providerPolicy)
+        await bounded(verifyBoardRecipient(sdk, this.prefs, row.owner, { coordinator: true, projectId: row.projectId }));
+      if (!this.allowed(row)) return;
     } catch (error) {
       if (!this.stopped && error instanceof OutsideWaitScope)
         this.records.save({ ...row, status: "out-of-scope" }, row);
