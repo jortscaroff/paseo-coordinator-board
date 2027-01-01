@@ -1,3 +1,4 @@
+import { readProviderPolicy, type ProviderPolicy } from "./provider-policy";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -89,6 +90,7 @@ const coordinatorStart = z.object({
 });
 const schema = z.object({
   projects: z.array(z.string()), coordinator: z.string().nullable(),
+  requireProviderPolicy: z.literal(true).optional(),
   enforceWorkerRoutes: z.boolean().default(false),
   requireFullWorkerAccess: z.boolean().default(false),
   workerModeOverrides: z.record(workerModeProvider, z.string().min(1).max(256)).default({}),
@@ -193,7 +195,7 @@ const schema = z.object({
     // The conversation question this reply answers, so its arrival closes that question and no other.
     question: z.string().max(64).optional(),
   })).default({}),
-  pendingCoordinator: coordinatorStart.optional(),
+  pendingCoordinator: coordinatorStart.extend({ workspaceId: z.string().optional() }).optional(),
   createdCoordinator: coordinatorStart.extend({ workspaceId: z.string() }).optional(),
   // For each coordinator, the tool contract its current conversation holds: the fingerprint and contract number
   // from its first board tool call, and the guide revision it read and was told to read.
@@ -213,7 +215,7 @@ const schema = z.object({
   // Questions closed with evidence, by question key. A closed question never opens again.
   closedQuestions: tolerantRecord(closedQuestion),
 });
-export type Preferences = z.infer<typeof schema>;
+export type Preferences = z.infer<typeof schema> & { readonly providerPolicy?: ProviderPolicy };
 
 
 export type DispatchReceipt = Preferences["dispatchReceipts"][string];
@@ -302,6 +304,7 @@ export function setCoordinator(scope: Preferences, id: string | null) {
 export class PreferenceStore {
   private readonly coordinatorListeners = new Set<(scope: Preferences) => void>();
 
+  private policyRequired = false;
   constructor(private readonly path: string) {}
   onCoordinatorChange(listener: (scope: Preferences) => void) {
     this.coordinatorListeners.add(listener);
@@ -309,11 +312,21 @@ export class PreferenceStore {
   }
   get directory() { return dirname(this.path); }
   read(): Preferences {
-    try { return schema.parse(JSON.parse(readFileSync(this.path, "utf8"))); }
+    let value: Preferences;
+    try { value = schema.parse(JSON.parse(readFileSync(this.path, "utf8"))); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return schema.parse({ projects: [], coordinator: null, judgments: {} });
-      throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      value = schema.parse({ projects: [], coordinator: null, judgments: {} });
     }
+    this.policyRequired ||= value.requireProviderPolicy === true;
+    const policy = readProviderPolicy(this.directory, this.policyRequired);
+    if (policy) {
+      // Latch the requirement in memory and on the next normal preferences write.
+      this.policyRequired = true;
+      value.requireProviderPolicy = true;
+      Object.defineProperty(value, "providerPolicy", { value: policy });
+    }
+    return value;
   }
   readDispatchScope() {
     const scope = this.read();

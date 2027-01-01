@@ -5,8 +5,12 @@ import { reportingKey } from "../shared/contract";
 import {
   assignmentInputSchema, available, codexAccountFallback, effectiveWorkerMode, includedCatalog, projectConfigurationsFor, projectProviderExclusions, workerSpeedForModel,
   resolveRoute, routingForProject, sameRoute, supportsWorkerHooks, modelSpeedTierSchema,
-  type CatalogModel, type DispatchInput, type ModelKey, type ModelSpeedTier, type ProviderEntry, type ProjectConfigurations, type ProjectExcludedProviders, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkspaceChoice,
+  type CatalogModel, type DispatchInput, type ModelKey, type ModelSpeedTier, type ProviderEntry, type ProjectConfigurations, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkspaceChoice,
 } from "../shared/dispatch";
+import { verifyCoordinator } from "./provider-guard";
+import { localOnly, policyCatalog, policyRevision, policyRoutes, projectGate, projectRegistry, providerDenied,
+  requireProvider, requireSamePolicy, type PolicyScope, type ProviderGate, type Registry } from "./provider-policy";
+import type { Preferences } from "./preferences";
 import { readAccountUsage } from "./usage-routing";
 import { canReceiveBoardInput, readPages } from "./discovery";
 import { workspacePathIsAbsolute } from "../shared/host-assignment";
@@ -16,14 +20,10 @@ export { resolveRoute, validateCandidates } from "../shared/dispatch";
 type Sdk = PluginHandlerContext["paseo"];
 type PaseoWorkspace = Awaited<ReturnType<Sdk["workspaces"]["list"]>>["entries"][number];
 type PaseoAgentConfig = Parameters<Sdk["agents"]["create"]>[0]["config"];
-type DispatchScope = {
-  projects: string[];
+type DispatchScope = PolicyScope & Pick<Preferences, "createdCoordinator"> & {
   routing: RoutePolicy;
   projectRouting?: ProjectRouting;
   projectConfigurations?: ProjectConfigurations;
-  projectExcludedProviders?: ProjectExcludedProviders;
-  coordinator: string | null;
-  excludedProviders: string[];
   enforceWorkerRoutes?: boolean;
   usageRouting?: boolean;
   requireFullWorkerAccess?: boolean;
@@ -119,7 +119,7 @@ function isCodexAccount(id: string, config?: ProviderConfig) {
 }
 
 export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, withLabels = false, withCoordinatorModes = false,
-  requireFullAccess = false): Promise<Directory> {
+  requireFullAccess = false, gate?: ProviderGate): Promise<Directory> {
   const [availability, labels, config] = await Promise.all([
     readProviderAvailability(paseo),
     withLabels ? paseo.providers.snapshot().then(s => new Map(s.entries.map(e => [e.provider, e.label]))).catch(() => null) : null,
@@ -128,7 +128,8 @@ export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, wi
   const providerConfig = config?.providers;
   const codexAccountIds = [...new Set(["codex", ...Object.keys(providerConfig ?? {})])]
     .filter(id => isCodexAccount(id, providerConfig?.[id]));
-  const rows = await Promise.all(availability.map(async ({ provider, available, error }) => {
+  const visible = gate ? availability.filter(p => gate.providers.includes(p.provider)) : availability;
+  const rows = await Promise.all(visible.map(async ({ provider, available, error }) => {
     const configured = providerConfig && Object.hasOwn(providerConfig, provider) ? providerConfig[provider] : undefined;
     available = available && configured?.enabled !== false;
     const info: Omit<ProviderEntry, "included"> = {
@@ -177,11 +178,11 @@ export async function readProviderDirectory(paseo: ProviderSdk, cwd?: string, wi
     }
     return { info, models };
   }));
-  return { providers: rows.map(row => row.info), catalog: rows.flatMap(row => row.models) };
+  return { providers: rows.map(row => row.info), catalog: policyCatalog(rows.flatMap(row => row.models), gate) };
 }
 
-export async function readCatalog(paseo: ProviderSdk, cwd?: string, withCoordinatorModes = false, requireFullAccess = false) {
-  const directory = await readProviderDirectory(paseo, cwd, false, withCoordinatorModes, requireFullAccess);
+export async function readCatalog(paseo: ProviderSdk, cwd?: string, withCoordinatorModes = false, requireFullAccess = false, gate?: ProviderGate) {
+  const directory = await readProviderDirectory(paseo, cwd, false, withCoordinatorModes, requireFullAccess, gate);
   const available = directory.providers.filter(p => p.available);
   if (available.length && available.every(p => p.status === "error"))
     throw new Error("이 호스트의 모델 목록을 읽지 못했습니다. 연결을 확인하고 다시 시도해 주세요. / Could not read this host's model list. Check the connection and try again.");
@@ -265,25 +266,33 @@ function validateCoordinatorRoute(route: RouteChoice, catalog: CatalogModel[], e
     throw new Error("설정에서 이 실행기의 작업 권한 모드를 선택해 주세요. / Choose a worker permission mode for this provider in Settings.");
 }
 
-export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> & ProviderSdk, request: DispatchInput,
+export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> & Partial<Pick<Sdk, "projects">> & ProviderSdk, request: DispatchInput,
   getScope: () => DispatchScope, placement?: WorkerTarget) {
   const input = assignmentInputSchema.parse(request);
-  const scopeForProject = () => {
-    const state = getScope();
+  const start = getScope();
+  const revision = policyRevision(start);
+  if (start.providerPolicy && (placement?.parentServerId || placement?.deliver ||
+      (placement && placement.projectId !== input.projectId))) throw new Error(localOnly);
+  let registry: Registry = start.providerPolicy ? await projectRegistry(paseo) : [];
+  const scopeForProject = (state = getScope()) => {
+    requireSamePolicy(revision, state);
+    const gate = projectGate(state, input.projectId, registry);
+    requireProvider(gate, input.expectedRoute.provider);
     if (typeof state.coordinator !== "string" || !state.coordinator) throw new Error("현재 기기의 코디네이터를 먼저 지정해 주세요.");
     if (!state.projects.includes(input.projectId)) throw new Error("이 호스트에서 관리할 프로젝트를 먼저 선택해 주세요.");
     return {
       workerModeOverrides: state.workerModeOverrides ?? {},
       requireFullAccess: state.requireFullWorkerAccess === true,
       coordinator: state.coordinator,
-      routing: routingForProject(state.routing, state.projectRouting, input.projectId, state.projectConfigurations),
+      gate,
+      routing: policyRoutes(routingForProject(state.routing, state.projectRouting, input.projectId, state.projectConfigurations), gate),
       configuration: projectConfigurationsFor(state.projectConfigurations, input.projectId),
       excluded: [...state.excludedProviders, ...projectProviderExclusions(state.projectExcludedProviders, input.projectId)],
       enforceRoutes: state.enforceWorkerRoutes === true,
       usageRouting: state.usageRouting !== false,
     };
   };
-  const initial = scopeForProject();
+  const initial = scopeForProject(start.providerPolicy ? getScope() : start);
   const routeSource = input.routeSource ?? "board";
   const usesBoardUsage = (scope: typeof initial) =>
     (routeSource === "board" || scope.enforceRoutes) && scope.usageRouting && !scope.routing[input.grade];
@@ -305,9 +314,23 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
   let modeId: string | undefined;
   let serviceTier: string | undefined;
   let includeRouteSource = true;
-  let deferredLocalPrompt = initial.requireFullAccess && !placement?.deliver;
+  let deferredLocalPrompt = (initial.requireFullAccess || !!initial.gate) && !placement?.deliver;
   let route = input.expectedRoute;
-  const readWorkerCatalog = () => readCatalog(paseo, target.workspaceDirectory, false, initial.requireFullAccess);
+  // Repeat live identity checks after host placement and again after the timeline read.
+  const verifyTarget = async (current = target) => {
+    if (!initial.gate) return;
+    if (!current || current.id !== target.id || current.projectId !== input.projectId || !usable(current) ||
+        !current.projectRootPath || current.workspaceDirectory !== target.workspaceDirectory) throw new Error(providerDenied);
+    const state = getScope();
+    requireSamePolicy(revision, state);
+    registry = await projectRegistry(paseo);
+    await verifyCoordinator(paseo, state, registry);
+    const gate = projectGate(state, input.projectId, registry, current.projectRootPath, current.workspaceDirectory ?? undefined);
+    requireProvider(gate, route.provider);
+    scopeForProject();
+  };
+  if (initial.gate) await verifyTarget();
+  const readWorkerCatalog = () => readCatalog(paseo, target.workspaceDirectory, false, initial.requireFullAccess, initial.gate);
   const verifyFullAccess = (catalog: CatalogModel[]) => {
     const required = catalog.find(model => model.provider === route.provider)?.fullAccessWorkerMode;
     if (!required) throw new Error(unavailableFullAccess);
@@ -330,8 +353,20 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
     if (typeof previousTier === "string") serviceTier = previousTier;
     const previousProvider = receipt.agent.metadata[routeProviderKey];
     if (typeof previousProvider === "string") route = { ...route, provider: previousProvider };
-    if (initial.requireFullAccess && (modeId !== verifyFullAccess(await readWorkerCatalog()) || receipt.agent.currentModeId !== modeId))
-      throw new Error(unavailableFullAccess);
+    if (initial.gate) {
+      requireProvider(initial.gate, route.provider);
+      // Old inline create requests cannot be safely replayed with a deferred prompt.
+      if (parent !== initial.coordinator || receipt.agent.provider !== route.provider ||
+          (previousProvider !== undefined && typeof previousProvider !== "string") ||
+          receipt.agent.metadata[deferredPromptKey] !== true) throw new Error(providerDenied);
+    }
+    if (initial.requireFullAccess || initial.gate) {
+      const catalog = await readWorkerCatalog();
+      if (initial.gate && (!available(route, catalog) || (input.needsHooks && !supportsWorkerHooks(route.provider, catalog))))
+        throw new Error(providerDenied);
+      if (initial.requireFullAccess && (modeId !== verifyFullAccess(catalog) || receipt.agent.currentModeId !== modeId))
+        throw new Error(unavailableFullAccess);
+    }
     // Replay old create payloads without metadata added in later versions.
     deferredLocalPrompt = receipt.agent.metadata[deferredPromptKey] === true;
     includeRouteSource = Object.hasOwn(receipt.agent.metadata, routeSourceKey);
@@ -363,6 +398,7 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
     };
     route = selectRoute(initial);
     const provider = route.provider;
+    requireProvider(initial.gate, provider);
     const workerSpeed = workerSpeedForModel(initial.configuration, route);
     modeId = initial.requireFullAccess ? verifyFullAccess(catalog) : effectiveWorkerMode(provider, initial.workerModeOverrides, catalog);
     if (routeSource === "coordinator") validateCoordinatorRoute(route, catalog, initial.excluded, input.needsHooks, modeId);
@@ -392,10 +428,29 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
   }
   if (input.expectedModeId !== undefined && input.expectedModeId !== modeId)
     throw new Error("작업 권한이 배정 미리보기와 다릅니다. 호스트 설정을 다시 확인해 주세요. / The worker permission mode differs from the assignment preview. Check the host settings.");
+  if (initial.gate) scopeForProject();
   await placement?.beforeCreate();
+  const revalidate = async () => {
+    const live = await workspace.refresh();
+    if (!live) throw new Error(providerDenied);
+    await verifyTarget(live);
+  };
+  if (initial.gate) {
+    await revalidate();
+    if (receipt) {
+      const live = (await paseo.agents.ref(sessionId).refresh())?.agent;
+      if (!live || live.id !== sessionId || live.archivedAt || live.internal || live.workspaceId !== target.id ||
+          live.provider !== route.provider || live.metadata?.[fingerprintKey] !== fingerprint ||
+          live.metadata?.[routeProviderKey] !== receipt.agent.metadata?.[routeProviderKey] ||
+          (modeId && live.currentModeId !== modeId)) throw new Error(providerDenied);
+    }
+  }
   verifyBeforeCreate?.();
-  const checkAccessPolicy = () => {
+  const checkAccessPolicy = (agent?: { provider?: string; workspaceId?: string | null; metadata?: Record<string, unknown> }) => {
     const current = scopeForProject();
+    requireProvider(current.gate, route.provider);
+    if (current.gate && agent && (agent.provider !== route.provider || agent.workspaceId !== target.id ||
+        agent.metadata?.[fingerprintKey] !== fingerprint || agent.metadata?.[dispatchParentKey] !== parent)) throw new Error(providerDenied);
     if (current.requireFullAccess !== initial.requireFullAccess)
       throw new Error("작업 권한 설정이 바뀌었습니다. 미리보기를 다시 확인해 주세요. / Worker permission settings changed. Preview the assignment again.");
   };
@@ -420,13 +475,17 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
     },
   });
   if (worker.id !== sessionId || worker.workspaceId !== target.id) throw new Error("생성된 세션과 대상 워크스페이스가 일치하는지 확인해 주세요.");
-  if (modeId) {
+  if (modeId || initial.gate) {
     const agent = (await paseo.agents.ref(sessionId).refresh())?.agent;
-    if (agent?.currentModeId !== modeId)
+    if (initial.gate) {
+      if (!agent || agent.id !== sessionId || agent.archivedAt || agent.internal) throw new Error(providerDenied);
+      checkAccessPolicy(agent);
+    }
+    if (modeId && agent?.currentModeId !== modeId)
       throw new Error(`작업 세션 ${sessionId}을 만들었지만 요청한 권한 '${modeId}'를 확인할 수 없습니다. 기존 세션에서 권한을 확인하세요. / Worker ${sessionId} was created, but its '${modeId}' permission mode could not be verified. Check the existing session.`);
   }
   if (placement?.deliver) await placement.deliver(worker, parent, messageId, input.prompt, initial.requireFullAccess ? modeId : undefined);
-  else if (deferredLocalPrompt) await sendWorkerAssignment(paseo, sessionId, parent, undefined, messageId, input.prompt, checkAccessPolicy, modeId);
+  else if (deferredLocalPrompt) await sendWorkerAssignment(paseo, sessionId, parent, undefined, messageId, input.prompt, checkAccessPolicy, modeId, initial.gate ? revalidate : undefined);
   return { sessionId, route, ...(modeId && { modeId }), ...(input.taskKind && { taskKind: input.taskKind }) };
 }
 
@@ -439,7 +498,9 @@ export function hasSourcedMessage(page: MessagePage, messageId: string, sender: 
 }
 
 export async function sendWorkerAssignment(paseo: Pick<Sdk, "agents">, sessionId: string, sourceAgentId: string,
-  sourceAgentServerId: string | undefined, messageId: string, text: string, checkScope: () => void, requiredMode?: string) {
+  sourceAgentServerId: string | undefined, messageId: string, text: string,
+  checkScope: (agent: NonNullable<Awaited<ReturnType<ReturnType<Sdk["agents"]["ref"]>["refresh"]>>>["agent"]) => void,
+  requiredMode?: string, revalidate?: () => Promise<void>) {
   const worker = paseo.agents.ref(sessionId);
   const options = { sourceAgentId, sourceAgentServerId, messageId };
   const unconfirmed = (cause?: unknown) => Object.assign(new Error(
@@ -450,15 +511,18 @@ export async function sendWorkerAssignment(paseo: Pick<Sdk, "agents">, sessionId
   const timeline = await worker.timeline.refetch({ direction: "tail", projection: "projected", limit: 48 })
     .catch(cause => { throw unconfirmed(cause); });
   if (timeline.error || timeline.gap || timeline.staleCursor) throw unconfirmed();
-  if (hasSourcedMessage(timeline, messageId, sourceAgentId, text)) return;
+  const delivered = hasSourcedMessage(timeline, messageId, sourceAgentId, text);
+  if (delivered && !revalidate) return;
+  if (revalidate) await revalidate();
   const agent = (await worker.refresh().catch(cause => { throw unconfirmed(cause); }))?.agent;
-  if (!agent || agent.id !== sessionId || agent.archivedAt || agent.internal || !canReceiveBoardInput(agent, false)) {
+  if (!agent || agent.id !== sessionId || agent.archivedAt || agent.internal || (!delivered && !canReceiveBoardInput(agent, false))) {
     throw new Error(sourceAgentServerId
       ? "원격 세션이 작업 지시를 받을 수 있는 상태인지 확인해 주세요. / Check whether the remote session is ready for a work request."
       : "작업 세션이 지시를 받을 수 있는 상태인지 확인해 주세요. / Check whether the worker session is ready for a work request.");
   }
   if (requiredMode && agent.currentModeId !== requiredMode) throw new Error(unavailableFullAccess);
-  checkScope();
+  checkScope(agent);
+  if (delivered) return;
   // Use the host's queue. A failed send can only be checked again by an explicit same-key replay.
   await worker.send(text, options).catch(cause => { throw unconfirmed(cause); });
 }

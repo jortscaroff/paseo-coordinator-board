@@ -2,6 +2,8 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { coordinatorOwnerKey, coordinatorStartPrompt, readBootstrapExtra, retiredCoordinator, retiredState, type OpenCards } from "./coordinator-bootstrap";
+import { verifyCoordinator } from "./provider-guard";
+import { coordinatorGate, policyRevision, projectRegistry, providerDenied, requireProvider, requireSamePolicy } from "./provider-policy";
 import { operatingDirectory } from "./operating-folders";
 import { type Preferences, PreferenceStore, setCoordinator } from "./preferences";
 import { conversationProvider } from "../shared/coordinator-tools";
@@ -149,7 +151,22 @@ export class CoordinatorLifecycle {
 
   private async prepare(paseo: Sdk, { expectedCoordinator, replace, skipHandoff = false, config, language = "ko", verifyRoute, coordinatorAdapter }: Start) {
     const scope = this.prefs.read();
-    verifyRoute?.(scope);
+    const revision = policyRevision(scope);
+    const provider = config.provider.split("/", 1)[0];
+    const validate = (current: Preferences) => {
+      requireSamePolicy(revision, current);
+      verifyRoute?.(current);
+    };
+    const verifyHost = async (agent?: Agent) => {
+      const registry = await projectRegistry(paseo);
+      const current = this.prefs.read();
+      validate(current);
+      requireProvider(coordinatorGate(current, registry), provider);
+      if (agent && agent.provider !== provider) throw new Error(providerDenied);
+      return registry;
+    };
+    validate(scope);
+    if (scope.providerPolicy) await verifyHost();
     if (!scope.projects.length) throw new Error("먼저 관리할 프로젝트를 선택해 주세요.");
     const current = scope.coordinator;
     if (skipHandoff && (!replace || !expectedCoordinator))
@@ -164,7 +181,13 @@ export class CoordinatorLifecycle {
     if (current && (!replace || repeated)) {
       const existing = (await paseo.agents.ref(current).refresh())?.agent;
       if (!existing?.workspaceId || existing.archivedAt || existing.status === "error") throw new Error("기존 코디네이터를 사용할 수 없습니다. 새 세션으로 교체해 주세요.");
-      if (this.prefs.read().coordinator !== current) throw new Error(stale);
+      if (scope.providerPolicy) {
+        const registry = await verifyHost(existing);
+        await verifyCoordinator(paseo, scope, registry, current, existing);
+      }
+      const latest = this.prefs.read();
+      requireSamePolicy(revision, latest);
+      if (latest.coordinator !== current) throw new Error(stale);
       return { sessionId: current, workspaceId: existing.workspaceId, reused: true };
     }
     const prepared = scope.createdCoordinator;
@@ -172,9 +195,13 @@ export class CoordinatorLifecycle {
       const previous = (await paseo.agents.ref(prepared.id).refresh())?.agent;
       if (previous?.metadata?.[ownerKey] === true && previous.workspaceId === prepared.workspaceId
           && !previous.archivedAt && previous.status !== "error") {
+        if (scope.providerPolicy) {
+          if (previous.id !== prepared.id) throw new Error(providerDenied);
+          await verifyHost(previous);
+        }
         verifyCoordinatorRuntime(previous, config, coordinatorAdapter);
         this.prefs.change(s => {
-          verifyRoute?.(s);
+          validate(s);
           if (!s.projects.length || s.coordinator !== current || s.pendingCoordinator) throw new Error(stale);
           setCoordinator(s, prepared.id);
           s.createdCoordinator = { ...prepared, previous: current, skipHandoff: undefined };
@@ -191,11 +218,12 @@ export class CoordinatorLifecycle {
       : { id: randomUUID(), previous: current, config, language: prepared?.language ?? language,
         ...(skipHandoff ? { skipHandoff: true } : {}) };
     this.prefs.change(s => {
+      requireSamePolicy(revision, s);
       if (!s.projects.length || s.coordinator !== current || s.pendingCoordinator?.id !== saved?.id) throw new Error(stale);
       s.pendingCoordinator = pending;
     });
     const requirePending = (s: Preferences) => {
-      verifyRoute?.(s);
+      validate(s);
       if (!s.projects.length || s.coordinator !== current || s.pendingCoordinator?.id !== pending.id) throw new Error(stale);
     };
 
@@ -203,8 +231,18 @@ export class CoordinatorLifecycle {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const workspace = await paseo.workspaces.open(directory);
     if (!workspace.current()?.title) await workspace.setTitle(pending.language === "en" ? "Coordinator operations" : "코디네이터 운영");
+    if (scope.providerPolicy) {
+      this.prefs.change(s => {
+        requirePending(s);
+        s.pendingCoordinator!.workspaceId = workspace.id;
+      });
+    }
     const handle = paseo.agents.ref(pending.id);
     let snapshot = (await handle.refresh())?.agent;
+    if (scope.providerPolicy && pending.previous && !pending.skipHandoff) {
+      // A handover sends the new provider the previous coordinator's context.
+      await verifyCoordinator(paseo, scope, await projectRegistry(paseo), pending.previous);
+    }
     requirePending(this.prefs.read());
     if (!snapshot) {
       // The handover rides in the creation request itself. No message goes to the old or the new session afterwards.
@@ -214,6 +252,10 @@ export class CoordinatorLifecycle {
         openCards: pending.previous ? await this.countOpenCards(paseo) : null,
         extra: readBootstrapExtra(this.prefs.directory),
       });
+      if (scope.providerPolicy) {
+        const registry = await verifyHost();
+        if (pending.previous && !pending.skipHandoff) await verifyCoordinator(paseo, scope, registry, pending.previous);
+      }
       requirePending(this.prefs.read());
       await workspace.agents.create({
         agentId: pending.id, idempotencyKey: pending.id,
@@ -233,6 +275,7 @@ export class CoordinatorLifecycle {
       throw new Error("새 코디네이터의 상태와 작업 위치를 확인할 수 없습니다. 기존 지정을 유지합니다.");
     }
     try {
+      if (scope.providerPolicy) await verifyHost(snapshot);
       verifyCoordinatorRuntime(snapshot, config, coordinatorAdapter);
     } catch (error) {
       // A live candidate that lacks tool support needs a new launch after its provider is fixed.

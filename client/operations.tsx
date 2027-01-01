@@ -245,6 +245,10 @@ export function OperationsPanel({ theme, hostId, settings, coordinator, configur
     return !!routingSettings && !settingsDisabled && canEditOperations(read, projectId, activeSettings.current, generation.current);
   }
   if (settings) return <View style={{ gap: 14 }}>
+    {data?.providerPolicyActive && <Text style={{ color: muted }}>{t(
+      "호스트 정책에 따라 현재 프로젝트에서 허용하는 실행기만 표시합니다. 배정은 이 호스트에서만 가능합니다.",
+      "Host policy limits providers to those allowed for these projects. Assignments stay on this host.",
+    )}</Text>}
     <FactReplyControls theme={theme} />
     <MergeJudgmentControls theme={theme} />
     <CoordinatorPinControls theme={theme} coordinator={coordinator} />
