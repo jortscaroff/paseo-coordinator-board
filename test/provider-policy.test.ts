@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOperations } from "../server/operations";
@@ -31,7 +32,7 @@ function fixture(id = "shared-project") {
   };
   writeFileSync(file, JSON.stringify(policy));
   const store = new PreferenceStore(prefs);
-  const owner = { id: "coordinator", workspaceId: id, status: "idle", pendingPermissions: [],
+  const owner = { id: "coordinator", workspaceId: id, cwd: join(dir, id), status: "idle", pendingPermissions: [],
     updatedAt: new Date().toISOString(), provider: id === "exclusive" ? "alternate" : "claude" };
   store.change(scope => {
     scope.projects = [id];
@@ -116,6 +117,69 @@ test("a new ID at a protected root and a moved ID are both unverified", () => {
   ]) expect(() => projectGate(scope, project.projectId, [project])).toThrow("registered project");
   expect(() => projectGate(scope, "missing", f.projects)).toThrow("registered project");
   expect(() => projectGate(scope, other.projectId, f.projects, original.projectRootPath)).toThrow("registered project");
+});
+
+test("an unrelated missing directory cannot grant access or disable verified projects", () => {
+  const f = fixture();
+  const [bound, ordinary, missing] = f.projects;
+  rmSync(missing.projectRootPath, { recursive: true });
+  const gate = (id: string) => projectGate(f.store.read(), id, f.projects);
+  expect(() => gate(missing.projectId)).toThrow("registered project");
+  expect(gate(ordinary.projectId)?.providers).toEqual(f.policy.defaults.providers);
+  expect(gate(bound.projectId)?.providers).toEqual(f.policy.projects[0].providers);
+});
+
+test("a second live ID at the same canonical root denies both, even through a directory alias", () => {
+  const f = fixture();
+  const [bound, other] = f.projects;
+  const alias = join(f.dir, "alias");
+  symlinkSync(bound.projectRootPath, alias, "junction");
+  other.projectRootPath = alias;
+  for (const { projectId } of [bound, other])
+    expect(() => projectGate(f.store.read(), projectId, f.projects)).toThrow("registered project");
+});
+
+test("replacing the pinned directory with a link cannot silently move the binding", () => {
+  const f = fixture();
+  const [bound] = f.projects;
+  const replacement = join(f.dir, "replacement");
+  renameSync(bound.projectRootPath, replacement);
+  symlinkSync(replacement, bound.projectRootPath, "junction");
+  expect(() => projectGate(f.store.read(), bound.projectId, f.projects)).toThrow("registered project");
+});
+
+test("external worktrees require a live reciprocal Git link and cannot be registered under a second ID", () => {
+  const f = fixture();
+  const [bound] = f.projects;
+  const parent = join(f.dir, "container");
+  mkdirSync(parent);
+  const root = join(parent, "repo");
+  mkdirSync(root);
+  bound.projectRootPath = f.policy.projects[0].projectRootPath = root;
+  writeFileSync(f.file, JSON.stringify(f.policy));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=" + join(f.dir, "empty"),
+    "-c", "commit.gpgSign=false", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", ...args],
+    { cwd: root, shell: false, timeout: 10_000, stdio: "ignore",
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(f.dir, "no-config"), GIT_TERMINAL_PROMPT: "0" } });
+  git("init");
+  git("commit", "--allow-empty", "-m", "fixture");
+  const linked = join(f.dir, "linked checkout");
+  git("worktree", "add", "--detach", linked);
+  const gate = (cwd: string) => projectGate(f.store.read(), bound.projectId, f.projects, root, cwd);
+  const child = join(linked, "src");
+  mkdirSync(child);
+  expect(gate(child)?.providers).toEqual(f.policy.projects[0].providers);
+  // The owner must still be unambiguous when the working directory is outside it.
+  const scope = f.store.read();
+  const conflicting = [...f.projects, { projectId: "ancestor", projectRootPath: parent }];
+  expect(() => projectGate(scope, bound.projectId, conflicting, root, child)).toThrow("registered project");
+  const copy = join(f.dir, "copy");
+  mkdirSync(copy);
+  writeFileSync(join(copy, ".git"), readFileSync(join(linked, ".git")));
+  expect(() => gate(copy)).toThrow("registered project");
+  f.projects.push({ ...bound, projectId: "alias", projectRootPath: linked });
+  expect(() => gate(linked)).toThrow("registered project");
+  expect(() => projectGate(f.store.read(), "alias", f.projects)).toThrow("registered project");
 });
 
 test("account fallback hints, user exclusions, usage and hook requirements stay inside the positive list", () => {

@@ -7,8 +7,9 @@ import contribute from "../index.server";
 import { managedSessions } from "../server/session-links";
 import { PreferenceStore } from "../server/preferences";
 import { coordinatorOwnerKey } from "../server/coordinator-bootstrap";
+import { operatingDirectory } from "../server/operating-folders";
 import { dispatchParentKey } from "../server/dispatch";
-import { boardScope } from "../shared/contract";
+import { boardScope, boardSnapshot } from "../shared/contract";
 import { linkSession } from "../shared/session-links";
 
 const cleanup: (() => void)[] = [];
@@ -48,14 +49,15 @@ function fixture() {
     if (old === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = old;
   }
-  const actor = (id: string, workspaceId: string, provider: string) => ({ id, workspaceId, provider, labels: {}, metadata: {},
+  const actor = (id: string, workspaceId: string, provider: string) => ({ id, workspaceId, cwd: join(root, workspaceId), provider, labels: {}, metadata: {},
     status: "idle", pendingPermissions: [], updatedAt: new Date().toISOString() });
   const agents = [actor("manager", "exclusive", "first"), actor("peer", "exclusive", "second"),
     actor("stale", "exclusive", "shared"), actor("outside", "common", "shared")];
   const page = (entries: unknown[]) => ({ entries, pageInfo: { hasMore: false, nextCursor: null } });
   const paseo = {
     agents: { list: async () => page(agents.map(agent => ({ agent }))),
-      ref: (id: string) => ({ refresh: async () => ({ agent: agents.find(a => a.id === id) }) }) },
+      ref: (id: string) => ({ refresh: async () => ({ agent: agents.find(a => a.id === id) }),
+        timeline: { refetch: async () => ({ epoch: "fixture", entries: [] }) } }) },
     workspaces: { list: async () => page(spaces), ref: (id: string) => ({ refresh: async () => spaces.find(w => w.id === id) }) },
     projects: { list: async () => ({ projects: spaces }) },
     providers: {
@@ -73,9 +75,17 @@ function fixture() {
     }
     return request.tools;
   }
-  const call = (rpc: typeof boardScope | typeof linkSession, input: unknown) =>
+  const call = (rpc: typeof boardScope | typeof linkSession | typeof boardSnapshot, input: unknown) =>
     handlers.get(rpc.name)!(rpc.input.parse(input), { paseo });
-  return { file, store, spaces, agents, open, call, paseo };
+  function addOperatingSpace() {
+    const directory = operatingDirectory(join(root, "plugin-workspaces"));
+    mkdirSync(directory, { recursive: true });
+    const space = { ...spaces[0], id: "operations", projectId: "internal-operations",
+      projectRootPath: directory, workspaceDirectory: directory };
+    spaces.push(space);
+    return space;
+  }
+  return { file, store, spaces, agents, open, call, paseo, addOperatingSpace };
 }
 
 test("interactive create, resume, refresh and import require the real workspace and provider, including unmanaged projects", async () => {
@@ -94,6 +104,30 @@ test("interactive create, resume, refresh and import require the real workspace 
     await expect(open({ reason, cwd: spaces[1].workspaceDirectory })).rejects.toThrow("provider policy");
   }
   await open({ purpose: "history", workspaceId: null, provider: "future" });
+});
+
+test("strict interactive opens reject per-session environment overrides on either side", async () => {
+  const { open, spaces } = fixture();
+  for (const [space, provider] of [[spaces[0], "first"], [spaces[1], "shared"]] as const) {
+    const target = { provider, workspaceId: space.id, cwd: space.workspaceDirectory };
+    await open(target);
+    for (const reason of ["create", "resume", "refresh", "import"] as const)
+      await expect(open({ ...target, reason, env: { CODEX_HOME: "fixture-profile" } })).rejects.toThrow("provider policy");
+  }
+});
+
+test("an open cannot use another project's folder or a nested repository with its parent's provider", async () => {
+  const { open, spaces } = fixture();
+  const cwd = join(spaces[0].workspaceDirectory, "child");
+  mkdirSync(cwd);
+  await open({ cwd });
+  mkdirSync(join(cwd, ".git"));
+  await expect(open({ cwd })).rejects.toThrow();
+  rmSync(join(cwd, ".git"), { recursive: true });
+  spaces[1].projectRootPath = spaces[1].workspaceDirectory = cwd;
+  await expect(open({ cwd })).rejects.toThrow();
+  spaces[1].projectRootPath = spaces[0].projectRootPath;
+  await expect(open({})).rejects.toThrow();
 });
 
 test("a Board coordinator can launch its assigned worker only on the permitted side", async () => {
@@ -130,12 +164,19 @@ test("named and board_action assignments use the same plan and fail after a coor
 });
 
 test("the operating workspace exception requires a matching candidate, provider and managed scope", async () => {
-  const { open, store } = fixture();
-  const candidate = { agentId: "pending", workspaceId: "operations", metadata: { [coordinatorOwnerKey]: true } };
+  const { open, store, addOperatingSpace, spaces } = fixture();
+  const operations = addOperatingSpace();
+  const candidate = { agentId: "pending", workspaceId: operations.id, cwd: operations.workspaceDirectory,
+    metadata: { [coordinatorOwnerKey]: true } };
   await expect(open(candidate)).rejects.toThrow("provider policy");
   store.change(s => { s.pendingCoordinator = { id: "pending", previous: "manager", workspaceId: "operations",
     config: { provider: "first/model" } }; });
   await open(candidate);
+  await expect(open({ ...candidate, metadata: {}, workspaceId: spaces[0].id, cwd: spaces[0].workspaceDirectory })).rejects.toThrow();
+  await expect(open({ ...candidate, cwd: spaces[1].workspaceDirectory })).rejects.toThrow();
+  operations.workspaceDirectory = spaces[1].workspaceDirectory;
+  await expect(open(candidate)).rejects.toThrow();
+  operations.workspaceDirectory = candidate.cwd;
   await expect(open({ ...candidate, workspaceId: "other" })).rejects.toThrow("provider policy");
   await expect(open({ ...candidate, provider: "second" })).rejects.toThrow("provider policy");
   store.change(s => { s.projects = ["common"]; });
@@ -162,16 +203,32 @@ test("project edits and manual role selection cannot keep an incompatible coordi
   expect(store.read().coordinator).toBe("outside");
 });
 
+test("strict policy does not treat a new open purpose as read-only history", async () => {
+  const { open } = fixture();
+  await expect(open({ purpose: "new-purpose" as never, provider: "future" })).rejects.toThrow("provider policy");
+});
+
 test("a superseded pending coordinator fails while registry verification is in flight", async () => {
-  const { open, store, paseo, spaces } = fixture();
+  const { open, store, paseo, spaces, addOperatingSpace } = fixture();
+  const cwd = addOperatingSpace().workspaceDirectory;
   store.change(s => { s.pendingCoordinator = { id: "pending", previous: "manager", workspaceId: "operations",
     config: { provider: "first/model" } }; });
   paseo.projects.list = async () => {
     store.change(s => { delete s.pendingCoordinator; });
     return { projects: spaces };
   };
-  await expect(open({ agentId: "pending", workspaceId: "operations", metadata: { [coordinatorOwnerKey]: true } }))
+  await expect(open({ agentId: "pending", workspaceId: "operations", cwd, metadata: { [coordinatorOwnerKey]: true } }))
     .rejects.toThrow("provider policy");
+});
+
+test("a link between two managed default projects stays visible under the target in a strict snapshot", async () => {
+  const { store, call } = fixture();
+  store.change(s => { s.projects = ["common", "new"]; s.coordinator = null; });
+  await call(linkSession, { sessionId: "outside", sourceProjectId: "common", targetProjectId: "new",
+    expectedTargetProjectId: null });
+  const snapshot = boardSnapshot.output.parse(await call(boardSnapshot, {}));
+  expect(snapshot.sessions.find(s => s.id === "outside")).toMatchObject({ projectId: "new", sourceProjectId: "common" });
+  expect(JSON.stringify(snapshot)).not.toContain("providerPolicy");
 });
 
 test("old cross-pool links and remote receipts cannot import other sessions into a strict plan", () => {

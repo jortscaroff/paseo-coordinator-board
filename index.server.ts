@@ -80,7 +80,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(saveBoardTask, async (input) => tasks.save(input, "person"));
   server.handle(importOpenPullTasks, async (input) => tasks.importOpenPulls(input, "person"));
 
-  const prefs = new PreferenceStore(join(dataDir, "scope.json"));
+  const operatingRoot = join(home, "plugin-workspaces");
+  const prefs = new PreferenceStore(join(dataDir, "scope.json"), operatingRoot);
   const removeWorkerLaunchGuard = registerWorkerLaunchGuard(server, prefs);
   registerCoordinatorWorkspace(server, prefs);
   const workerWatch = new WorkerWatch(prefs, Date.now, recoverPlacement);
@@ -90,7 +91,6 @@ export default function contribute(server: PluginServerContext) {
   const facts = new BoardFacts(prefs, notes, reader);
   const questionNotices = new QuestionNotices(prefs);
   facts.register(server);
-  const operatingRoot = join(home, "plugin-workspaces");
   const operatingFolders = operatingDirectories(operatingRoot);
   // Counted from the same snapshot as the board, for the handover prompt of a replacement coordinator.
   const openCards = async (paseo: PluginHandlerContext["paseo"]) => {
@@ -158,7 +158,8 @@ export default function contribute(server: PluginServerContext) {
     const { choices, sessions, evidence, coordinatorRow, ledger, discovered } = sessionView;
     const latest = prefs.read();
     const selected = new Set(latest.projects.filter(id => choices.has(id)));
-    const activeScope = { ...latest, projects: [...selected] };
+    // The host policy is deliberately non-enumerable. Keep it for both membership checks.
+    const activeScope = { ...latest, projects: [...selected], providerPolicy: latest.providerPolicy };
     // Loading the board should not wait on an idle check or a provider turn.
     if (Object.values(latest.pullMergeHistory).some(entry => entry.pullMerge.notification?.status === "queued")) {
       void mergeNotifications.resume(paseo).catch(() => console.warn("Could not resume queued merge notifications."));
@@ -355,8 +356,8 @@ export default function contribute(server: PluginServerContext) {
     for (const row of rows) {
       if (!row.serverId && !known.has(row.projectId)) known.set(row.projectId, { id: row.projectId, title: row.projectTitle, path: "" });
     }
-    const saved = prefs.read();
-    const scope = { ...saved, projects: saved.projects.filter(id => known.has(id)) };
+    const scope = prefs.read();
+    scope.projects = scope.projects.filter(id => known.has(id));
     const titles = new Map([...known].map(([id, p]) => [id, p.title]));
     const sessions = managedSessions(rows, scope, titles);
     const projects = [...known.values()];

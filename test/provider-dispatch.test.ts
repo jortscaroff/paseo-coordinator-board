@@ -12,7 +12,7 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const choice = (provider: string) => ({ provider, model: "fixture/model", effort: null });
 type Create = { agentId: string; config: { provider: string; modeId: string }; metadata: Record<string, unknown>; prompt?: string };
-type Agent = { id: string; workspaceId: string; provider: string; currentModeId: string; metadata: Record<string, unknown> };
+type Agent = { id: string; workspaceId: string; cwd: string; provider: string; currentModeId: string; metadata: Record<string, unknown> };
 type Send = { messageId: string; sourceAgentId: string };
 
 function fixture(projectId = "reserved") {
@@ -29,7 +29,8 @@ function fixture(projectId = "reserved") {
     projects: [{ projectId: "reserved", projectRootPath: join(root, "reserved"), providers }],
   }));
   policy();
-  const coordinator = { id: "owner", workspaceId: workspace.id, provider: projectId === "reserved" ? "codex" : "shared" };
+  const coordinator = { id: "owner", workspaceId: workspace.id, cwd: workspace.workspaceDirectory,
+    provider: projectId === "reserved" ? "codex" : "shared" };
   const job: DispatchInput = {
     projectId, workspaceId: workspace.id, grade: "C", title: "Synthetic task", prompt: "Review fixture",
     requestKey: "fixture-assignment", expectedRoute: choice(coordinator.provider),
@@ -73,7 +74,7 @@ function fixture(projectId = "reserved") {
         create: async (input: Create) => {
           requests.push(input);
           const { agentId, config, metadata } = input;
-          state.worker ??= { id: agentId, workspaceId: id, provider: config.provider.split("/")[0],
+          state.worker ??= { id: agentId, workspaceId: id, cwd: workspace.workspaceDirectory, provider: config.provider.split("/")[0],
             currentModeId: config.modeId, metadata: { ...metadata } };
           return state.worker;
         },
@@ -173,6 +174,44 @@ test("a workspace, registry or coordinator mismatch blocks local assignments wit
   }
 });
 
+test.each(["duplicate", "different", "unregistered"])("reject a worker with a root that is %s", async change => {
+  const f = fixture();
+  if (change === "duplicate") f.projects.push({ ...f.projects[0], projectId: "second" });
+  else {
+    if (change === "unregistered") f.projects.pop();
+    f.coordinator.cwd = f.workspace.workspaceDirectory = join(f.projects[0].projectRootPath, "..", "new");
+  }
+  await expect(f.assign()).rejects.toThrow();
+  expect(f.requests).toEqual([]);
+  expect(f.messages).toEqual([]);
+});
+
+test.each(["provider", "receipt", "deferred"])("a change to the worker %s blocks delivery and replay", async field => {
+  const f = fixture();
+  f.state.timelineRead = () => {
+    const worker = f.state.worker!;
+    if (field === "provider") Object.assign(worker, { providerUnavailable: true });
+    if (field === "receipt") worker.metadata["coordinator-board/dispatch-route-provider"] = "alternate";
+    if (field === "deferred") delete worker.metadata["coordinator-board/dispatch-deferred-prompt"];
+  };
+  await expect(f.assign()).rejects.toThrow();
+  expect(f.messages).toEqual([]);
+  await expect(f.assign()).rejects.toThrow();
+  expect(f.requests).toHaveLength(1);
+  expect(f.messages).toEqual([]);
+});
+
+test("a different worker cwd blocks delivery and subsequent same-key replay", async () => {
+  const f = fixture();
+  f.state.timelineRead = () => { f.state.worker!.cwd = f.projects[1].projectRootPath; };
+  await expect(f.assign()).rejects.toThrow();
+  expect(f.requests).toHaveLength(1);
+  expect(f.messages).toEqual([]);
+  await expect(f.assign()).rejects.toThrow();
+  expect(f.requests).toHaveLength(1);
+  expect(f.messages).toEqual([]);
+});
+
 test("revoking only the worker provider during the local capacity check prevents creation", async () => {
   const f = fixture();
   f.coordinator.provider = "alternate";
@@ -193,6 +232,17 @@ test("a replay must recheck the provider after the placement callback", async ()
     projectId: f.job.projectId, beforeCreate: async () => { checked = true; f.policy(["alternate"]); },
   })).rejects.toThrow(/provider policy/i);
   expect(checked).toBe(true);
+  expect(f.requests).toHaveLength(1);
+  expect(f.messages).toHaveLength(1);
+});
+
+test("replay stops before create if the recorded parent changes during placement", async () => {
+  const f = fixture();
+  await f.assign();
+  await expect(f.dispatch({
+    projectId: f.job.projectId,
+    beforeCreate: async () => { f.state.worker!.metadata["coordinator-board/dispatch-parent"] = "changed"; },
+  })).rejects.toThrow("provider policy");
   expect(f.requests).toHaveLength(1);
   expect(f.messages).toHaveLength(1);
 });

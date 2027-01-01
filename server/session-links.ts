@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SessionRow } from "../shared/contract";
 import { linkSession, listSessionLinks, type SessionLink } from "../shared/session-links";
 import { policyRevision, projectGate, providerDenied, requireProvider, requireSamePolicy } from "./provider-policy";
-import { verifiedWorkspace } from "./provider-guard";
+import { requireMatchingProfile, verifiedWorkspace, verifySessionLocation } from "./provider-guard";
 import { discoverSessions } from "./discovery";
 import { isManagedCoordinator, setCoordinator, type Preferences, type PreferenceStore } from "./preferences";
 
@@ -80,7 +80,8 @@ export function registerSessionLinks(server: PluginServerContext, store: Prefere
         if (!agent || agent.id !== input.sessionId) throw new Error(providerDenied);
         const workspace = await verifiedWorkspace(paseo, agent.workspaceId);
         if (workspace.projectId !== input.sourceProjectId) throw new Error(providerDenied);
-        requireProvider(projectGate(initial, input.sourceProjectId, projects, workspace.projectRootPath, workspace.workspaceDirectory ?? undefined), agent.provider);
+        requireMatchingProfile(agent);
+        verifySessionLocation(initial, projects, workspace, agent);
         requireProvider(projectGate(initial, input.targetProjectId, projects), agent.provider);
       }
       const target = projects.find(p => p.projectId === input.targetProjectId);

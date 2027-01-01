@@ -105,7 +105,8 @@ export async function planWorkerPlacement(paseo: HostSdk, scope: Preferences, pr
 
 function dispatchScope(scope: Preferences, coordinator: string) {
   return { providerPolicy: scope.providerPolicy, requireProviderPolicy: scope.requireProviderPolicy, createdCoordinator: scope.createdCoordinator,
-    projects: scope.projects, routing: scope.routing, projectRouting: scope.projectRouting, projectExcludedProviders: scope.projectExcludedProviders,
+    operatingRoot: scope.operatingRoot, projects: scope.projects, routing: scope.routing,
+    projectRouting: scope.projectRouting, projectExcludedProviders: scope.projectExcludedProviders,
     projectConfigurations: scope.projectConfigurations,
     enforceWorkerRoutes: scope.enforceWorkerRoutes,
     coordinator, excludedProviders: scope.excludedProviders,

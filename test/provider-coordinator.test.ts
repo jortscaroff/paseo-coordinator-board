@@ -31,8 +31,8 @@ function fixture(selected = ["reserved"]) {
     projects: [{ projectId: "reserved", projectRootPath: join(root, "reserved"), providers }],
   }));
   policy();
-  const scopePath = join(root, "scope.json"), operationsRoot = join(root, "operations");
-  const store = new PreferenceStore(scopePath);
+  const scopePath = join(root, "scope.json"), operationsRoot = join(root, "plugin-workspaces");
+  const store = new PreferenceStore(scopePath, operationsRoot);
   store.change(s => {
     s.projects = selected;
     s.usageRouting = false;
@@ -40,19 +40,21 @@ function fixture(selected = ["reserved"]) {
     s.routing.M = ["shared", "codex", "alternate", "future"].map(route);
   });
   const created: Create[] = [], probes: string[] = [];
-  const agents = new Map<string, { id: string; workspaceId: string; provider: string; currentModeId: string;
+  const agents = new Map<string, { id: string; workspaceId: string; cwd: string; provider: string; currentModeId: string;
     metadata: Record<string, unknown> }>();
   const state = {
     available: ["codex", "alternate", "shared", "future"],
     onOpen() {}, onCount() {}, afterCreate(_id: string) {}, onProbe() {},
   };
+  const operating = { id: "operations", projectId: "operations-project", workspaceDirectory: "",
+    projectRootPath: "", projectDisplayName: "Operations" };
   const workspace = {
     id: "operations", current: () => ({ title: "Operations" }),
     agents: { create: async (request: Create) => {
       created.push(request);
       const { agentId, config, metadata } = request;
       agents.set(agentId, { id: agentId, workspaceId: "operations", provider: config.provider.split("/")[0],
-        currentModeId: config.modeId, metadata });
+        currentModeId: config.modeId, cwd: operating.workspaceDirectory, metadata });
       state.afterCreate(agentId);
     } },
   };
@@ -73,8 +75,13 @@ function fixture(selected = ["reserved"]) {
       listModes: async () => ({ modes: [{ id: "auto", label: "Automatic" }] }),
     },
     workspaces: {
-      open: async () => { state.onOpen(); return workspace; },
-      ref: (id: string) => ({ refresh: async () => projects.find(p => p.projectId === id)
+      open: async (directory: string) => {
+        operating.workspaceDirectory = operating.projectRootPath = directory;
+        if (!projects.includes(operating)) projects.push(operating);
+        state.onOpen();
+        return workspace;
+      },
+      ref: (id: string) => ({ refresh: async () => id === operating.id ? operating : projects.find(p => p.projectId === id)
         ? { ...projects.find(p => p.projectId === id), id, workspaceDirectory: join(root, id) } : null }),
     },
     agents: { ref: (id: string) => ({ refresh: async () => {
@@ -84,7 +91,7 @@ function fixture(selected = ["reserved"]) {
     } }) },
   } as unknown as PluginHandlerContext["paseo"];
   const count = async () => { state.onCount(); return { decisions: 1, ledger: 0 }; };
-  const restart = () => new CoordinatorLifecycle(new PreferenceStore(scopePath), operationsRoot, count);
+  const restart = () => new CoordinatorLifecycle(new PreferenceStore(scopePath, operationsRoot), operationsRoot, count);
   const lifecycle = restart();
   const handlers = new Map<string, Callback>();
   const operations = createOperations(store, operationsRoot, undefined, undefined, count);
@@ -95,7 +102,7 @@ function fixture(selected = ["reserved"]) {
     await handlers.get(setupCoordinator.name)!(setupCoordinator.input.parse({
       expectedCoordinator: null, replace: false, expectedRoute: route(provider), expectedModeId: "auto", selection,
     }), { paseo: sdk }));
-  return { projects, sdk, store, policy, lifecycle, restart, setup, preview, created, probes, agents, state };
+  return { projects, sdk, store, policy, lifecycle, restart, setup, preview, created, probes, agents, state, operating };
 }
 
 test("M preview and setup retain only the two bound providers and can use the alternate", async () => {
@@ -216,7 +223,8 @@ test("reusing a current or previously prepared coordinator verifies its live ide
 test("a manually selected coordinator must live in the verified scope, even with a matching provider", async () => {
   const f = fixture();
   f.store.change(s => { s.coordinator = "selected"; });
-  const agent = { id: "selected", workspaceId: "other", provider: "codex", currentModeId: "auto", metadata: {} };
+  const agent = { id: "selected", workspaceId: "other", cwd: f.projects[0].projectRootPath,
+    provider: "codex", currentModeId: "auto", metadata: {} };
   f.agents.set(agent.id, agent);
   const ensure = () => f.lifecycle.ensure(f.sdk, start("codex", agent.id));
   await expect(ensure()).rejects.toThrow("provider policy");
@@ -255,6 +263,38 @@ test("a newly incompatible predecessor requires a clean replacement with no hand
   expect(f.created[1].config.provider).toBe("shared/fixture/model");
   expect(f.created[1].prompt).toBeUndefined();
   expect(f.store.read().createdCoordinator?.skipHandoff).toBe(true);
+});
+
+test("coordinator launch and reuse require the live dedicated operating folder", async () => {
+  const initial = fixture();
+  initial.state.onOpen = () => { initial.operating.workspaceDirectory = initial.projects[1].projectRootPath; };
+  await expect(initial.setup("codex")).rejects.toThrow();
+  expect(initial.created).toEqual([]);
+  const f = fixture();
+  const { sessionId } = await f.setup("codex");
+  const retry = () => f.restart().ensure(f.sdk, start("codex", sessionId));
+  const agent = f.agents.get(sessionId)!;
+  agent.cwd = f.projects[1].projectRootPath;
+  await expect(retry()).rejects.toThrow();
+  agent.cwd = f.operating.workspaceDirectory;
+  f.operating.projectRootPath = f.projects[0].projectRootPath;
+  await expect(retry()).rejects.toThrow();
+  expect(f.created).toHaveLength(1);
+});
+
+test("a lost M receipt cannot be retried with a different account after restart", async () => {
+  const f = fixture();
+  f.state.afterCreate = () => { throw Error("lost acknowledgment"); };
+  await expect(f.setup("codex")).rejects.toThrow("lost acknowledgment");
+  f.state.afterCreate = () => {};
+  const pending = f.store.read().pendingCoordinator;
+  f.state.available = ["alternate"];
+  await expect(f.restart().ensure(f.sdk, start("alternate"))).rejects.toThrow();
+  expect(f.store.read().pendingCoordinator).toEqual(pending);
+  expect(f.created).toHaveLength(1);
+  f.state.available.push("codex");
+  expect((await f.restart().ensure(f.sdk, start("codex"))).sessionId).toBe(pending!.id);
+  expect(f.created).toHaveLength(1);
 });
 
 test("a lost creation acknowledgment never authorizes a stale pending coordinator after restart", async () => {

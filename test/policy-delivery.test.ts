@@ -48,7 +48,7 @@ function fixture() {
   store.change(scope => { scope.projects = [projectId]; scope.coordinator = coordinator; });
   const workspace = { ...projects[0], id: "workspace", workspaceDirectory: projects[0].projectRootPath };
   const agents = Object.fromEntries([coordinator, sessionId].map(id => [id, {
-    id, workspaceId: workspace.id, status: "idle", provider: "dedicated", updatedAt: at,
+    id, workspaceId: workspace.id, cwd: workspace.workspaceDirectory, status: "idle", provider: "dedicated", updatedAt: at,
     pendingPermissions: [] as unknown[], activeTurn: null as { turnId: string } | null,
     labels: id === sessionId ? { "paseo.parent-agent-id": coordinator } : {},
     metadata: id === sessionId ? { "coordinator-board/dispatch-parent": coordinator, "coordinator-board/dispatch-intent": "fixture" } : {},
@@ -124,6 +124,7 @@ test("a rejected judgment notice does not consume its retry window", async () =>
 test("a new project can send through a shared provider only while its live registration is verifiable", async () => {
   const { sdk, store, owner, sent, projects, workspace } = fixture();
   Object.assign(workspace, projects[1], { workspaceDirectory: projects[1].projectRootPath });
+  owner.cwd = workspace.workspaceDirectory;
   store.change(scope => { scope.projects = ["other"]; });
   const ask = () => sendCoordinatorRequest(sdk, store, coordinator, requestKey, "Review");
   for (const provider of ["dedicated", "alternate", "unlisted"]) {
@@ -137,6 +138,35 @@ test("a new project can send through a shared provider only while its live regis
   expect(sent).toHaveLength(0);
   await ask();
   expect(sent).toHaveLength(1);
+});
+
+test("an unavailable profile on a closed coordinator cannot receive a queued request", async () => {
+  const { sdk, store, owner, sent } = fixture();
+  Object.assign(owner, { status: "closed", providerUnavailable: true, persistence: null });
+  await expect(sendCoordinatorRequest(sdk, store, coordinator, requestKey, "Review")).rejects.toThrow("provider policy");
+  expect(sent).toEqual([]);
+});
+
+test.each(["persistence", "runtimeInfo"])("the outer %s provider must agree, even when the adapter is shared", async field => {
+  const { sdk, store, owner, sent } = fixture();
+  const ask = () => sendCoordinatorRequest(sdk, store, coordinator, requestKey, "Review");
+  Object.assign(owner, { [field]: { provider: "alternate", metadata: { provider: "codex" } } });
+  await expect(ask()).rejects.toThrow("provider policy");
+  expect(sent).toEqual([]);
+  Object.assign(owner, { [field]: { provider: owner.provider, metadata: { provider: "codex" } } });
+  await ask();
+  expect(sent).toHaveLength(1);
+});
+
+test("an out-of-scope coordinator cwd at either recipient read prevents delivery", async () => {
+  for (const late of [false, true]) {
+    const { sdk, store, owner, sent, projects, workspace } = fixture();
+    const wrong = () => { owner.cwd = projects[1].projectRootPath; };
+    if (!late) wrong();
+    else Object.assign(sdk.workspaces, { ref: () => ({ refresh: async () => { wrong(); return workspace; } }) });
+    await expect(sendCoordinatorRequest(sdk, store, coordinator, requestKey, "Review")).rejects.toThrow();
+    expect(sent).toHaveLength(0);
+  }
 });
 
 test("scope changes during recipient verification stop a coordinator send", async () => {

@@ -1,7 +1,7 @@
 import { readProviderPolicy, type ProviderPolicy } from "./provider-policy";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { sessionLinkSchema } from "../shared/session-links";
 import {clarificationCard, clarificationEntry} from "../shared/clarifications";
@@ -215,7 +215,7 @@ const schema = z.object({
   // Questions closed with evidence, by question key. A closed question never opens again.
   closedQuestions: tolerantRecord(closedQuestion),
 });
-export type Preferences = z.infer<typeof schema> & { readonly providerPolicy?: ProviderPolicy };
+export type Preferences = z.infer<typeof schema> & { readonly providerPolicy?: ProviderPolicy; readonly operatingRoot?: string };
 
 
 export type DispatchReceipt = Preferences["dispatchReceipts"][string];
@@ -305,7 +305,7 @@ export class PreferenceStore {
   private readonly coordinatorListeners = new Set<(scope: Preferences) => void>();
 
   private policyRequired = false;
-  constructor(private readonly path: string) {}
+  constructor(private readonly path: string, readonly operatingRoot = join(dirname(path), "..", "..", "plugin-workspaces")) {}
   onCoordinatorChange(listener: (scope: Preferences) => void) {
     this.coordinatorListeners.add(listener);
     return () => { this.coordinatorListeners.delete(listener); };
@@ -325,6 +325,7 @@ export class PreferenceStore {
       this.policyRequired = true;
       value.requireProviderPolicy = true;
       Object.defineProperty(value, "providerPolicy", { value: policy });
+      Object.defineProperty(value, "operatingRoot", { value: this.operatingRoot });
     }
     return value;
   }

@@ -2,7 +2,8 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { coordinatorOwnerKey, coordinatorStartPrompt, readBootstrapExtra, retiredCoordinator, retiredState, type OpenCards } from "./coordinator-bootstrap";
-import { verifyCoordinator } from "./provider-guard";
+import { requireMatchingProfile, verifyCoordinator, verifyOperatingWorkspace } from "./provider-guard";
+import { pinnedRoot } from "./provider-roots";
 import { coordinatorGate, policyRevision, projectRegistry, providerDenied, requireProvider, requireSamePolicy } from "./provider-policy";
 import { operatingDirectory } from "./operating-folders";
 import { type Preferences, PreferenceStore, setCoordinator } from "./preferences";
@@ -162,7 +163,10 @@ export class CoordinatorLifecycle {
       const current = this.prefs.read();
       validate(current);
       requireProvider(coordinatorGate(current, registry), provider);
-      if (agent && agent.provider !== provider) throw new Error(providerDenied);
+      if (agent) {
+        if (agent.provider !== provider || agent.internal) throw new Error(providerDenied);
+        requireMatchingProfile(agent);
+      }
       return registry;
     };
     validate(scope);
@@ -197,7 +201,7 @@ export class CoordinatorLifecycle {
           && !previous.archivedAt && previous.status !== "error") {
         if (scope.providerPolicy) {
           if (previous.id !== prepared.id) throw new Error(providerDenied);
-          await verifyHost(previous);
+          await verifyOperatingWorkspace(paseo, scope, await verifyHost(previous), prepared, previous.cwd);
         }
         verifyCoordinatorRuntime(previous, config, coordinatorAdapter);
         this.prefs.change(s => {
@@ -213,6 +217,8 @@ export class CoordinatorLifecycle {
     // Keep the candidate ID across disconnects and plugin restarts. A retry can
     // adopt the exact same daemon session even if its creation receipt was lost.
     const saved = scope.pendingCoordinator;
+    if (scope.providerPolicy && saved?.workspaceId && (saved.previous !== current || !sameStart(saved)))
+      throw new Error("이전 코디네이터 생성 결과를 확인한 뒤 지정을 해제하세요. / Reconcile the pending coordinator before changing its route.");
     // Once a named folder exists, use it across devices with different board languages.
     const pending: Pending = saved?.previous === current && sameStart(saved) ? saved
       : { id: randomUUID(), previous: current, config, language: prepared?.language ?? language,
@@ -229,14 +235,14 @@ export class CoordinatorLifecycle {
 
     const directory = operatingDirectory(this.operatingRoot, pending.language);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (scope.providerPolicy) pinnedRoot(directory);
     const workspace = await paseo.workspaces.open(directory);
-    if (!workspace.current()?.title) await workspace.setTitle(pending.language === "en" ? "Coordinator operations" : "코디네이터 운영");
+    const owner = { ...pending, workspaceId: workspace.id };
     if (scope.providerPolicy) {
-      this.prefs.change(s => {
-        requirePending(s);
-        s.pendingCoordinator!.workspaceId = workspace.id;
-      });
+      if (pending.workspaceId && pending.workspaceId !== workspace.id) throw new Error(providerDenied);
+      await verifyOperatingWorkspace(paseo, scope, await verifyHost(), owner, directory);
     }
+    if (!workspace.current()?.title) await workspace.setTitle(pending.language === "en" ? "Coordinator operations" : "코디네이터 운영");
     const handle = paseo.agents.ref(pending.id);
     let snapshot = (await handle.refresh())?.agent;
     if (scope.providerPolicy && pending.previous && !pending.skipHandoff) {
@@ -255,8 +261,14 @@ export class CoordinatorLifecycle {
       if (scope.providerPolicy) {
         const registry = await verifyHost();
         if (pending.previous && !pending.skipHandoff) await verifyCoordinator(paseo, scope, registry, pending.previous);
-      }
-      requirePending(this.prefs.read());
+        await verifyOperatingWorkspace(paseo, scope, registry, owner, directory);
+        // From this point the daemon may have accepted the create even if the reply is lost.
+        // A handover rejected before this point can still be replaced by a clean start.
+        this.prefs.change(s => {
+          requirePending(s);
+          s.pendingCoordinator = owner;
+        });
+      } else requirePending(this.prefs.read());
       await workspace.agents.create({
         agentId: pending.id, idempotencyKey: pending.id,
         title: "코디네이터 세션", metadata: { [ownerKey]: true }, ...(prompt ? { prompt } : {}),
@@ -275,7 +287,7 @@ export class CoordinatorLifecycle {
       throw new Error("새 코디네이터의 상태와 작업 위치를 확인할 수 없습니다. 기존 지정을 유지합니다.");
     }
     try {
-      if (scope.providerPolicy) await verifyHost(snapshot);
+      if (scope.providerPolicy) await verifyOperatingWorkspace(paseo, scope, await verifyHost(snapshot), owner, snapshot.cwd);
       verifyCoordinatorRuntime(snapshot, config, coordinatorAdapter);
     } catch (error) {
       // A live candidate that lacks tool support needs a new launch after its provider is fixed.

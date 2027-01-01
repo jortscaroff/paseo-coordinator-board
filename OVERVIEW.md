@@ -203,9 +203,15 @@ M coordinates and verifies across the entire selection. Select only projects tha
 
 This policy trusts the host's provider definitions and project registry. It cannot verify an external provider's billing or restrict a standalone CLI.
 
+Use the resolved directory itself for each protected root. A redirected path, duplicate registration or overlapping project is ambiguous. A missing directory cannot authorize a session. An unrelated missing folder does not stop a verified project. The Board checks both the workspace directory and the live session's working directory. A subfolder may belong to a different checkout. A linked Git worktree must point to the main checkout and have a matching entry there.
+
+Strict interactive opens require an empty session environment overlay. Define each account on the host. The Board checks the provider ID against the runtime and persistence IDs when available. The underlying adapter may be shared. Before enabling the policy, reconcile existing sessions and accepted daemon messages. Snapshots cannot attest to earlier environment overrides and the Board cannot recall messages already accepted by Paseo.
+
 On a host with this policy, the Board also checks every interactive Paseo open, including unmanaged projects, imports, resumes and refreshes. An unverified workspace is blocked. The Board's own M workspace must match the current or pending coordinator. A change to the managed set clears the designation and pending handover. Start a fresh coordinator for a different provider list. A link cannot import another list's sessions. Direct child launches from a Board coordinator must use Board dispatch.
 
 Before sending work, queued replies, retries or automatic notifications, the Board checks the live recipient and current scope. Historical viewing is separate. These guards require a running plugin. They do not stop work already in progress or intercept direct messages to sessions that are already open outside Board delivery.
+
+A Board-created coordinator must use its exact registered operating folder. If creation may have succeeded, retry the same candidate and provider. Check the pending outcome and explicitly clear the designation before choosing a different route. A handover rejected before launch can still be replaced by a clean start.
 
 ## Kanban and decision records
 

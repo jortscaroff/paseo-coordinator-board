@@ -7,7 +7,7 @@ import {
   resolveRoute, routingForProject, sameRoute, supportsWorkerHooks, modelSpeedTierSchema,
   type CatalogModel, type DispatchInput, type ModelKey, type ModelSpeedTier, type ProviderEntry, type ProjectConfigurations, type ProjectRouting, type RouteChoice, type RoutePolicy, type WorkspaceChoice,
 } from "../shared/dispatch";
-import { verifyCoordinator } from "./provider-guard";
+import { requireMatchingProfile, verifyCoordinator, verifySessionLocation } from "./provider-guard";
 import { localOnly, policyCatalog, policyRevision, policyRoutes, projectGate, projectRegistry, providerDenied,
   requireProvider, requireSamePolicy, type PolicyScope, type ProviderGate, type Registry } from "./provider-policy";
 import type { Preferences } from "./preferences";
@@ -330,6 +330,21 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
     scopeForProject();
   };
   if (initial.gate) await verifyTarget();
+  type Agent = NonNullable<Awaited<ReturnType<ReturnType<Sdk["agents"]["ref"]>["refresh"]>>>["agent"];
+  const verifyWorker = (agent: Agent) => {
+    requireMatchingProfile(agent);
+    // Check the receipt on every live read. An old inline create cannot be safely
+    // replayed with a deferred prompt, even when the account and workspace match.
+    const recorded = agent.metadata?.[routeProviderKey];
+    if (agent.id !== sessionId || agent.archivedAt || agent.internal || agent.workspaceId !== target.id ||
+        agent.provider !== route.provider || agent.metadata?.[fingerprintKey] !== fingerprint ||
+        agent.metadata[dispatchParentKey] !== initial.coordinator || agent.metadata[deferredPromptKey] !== true ||
+        (recorded !== undefined ? recorded : input.expectedRoute.provider) !== route.provider)
+      throw new Error(providerDenied);
+    const state = getScope();
+    requireSamePolicy(revision, state);
+    verifySessionLocation(state, registry, target, agent);
+  };
   const readWorkerCatalog = () => readCatalog(paseo, target.workspaceDirectory, false, initial.requireFullAccess, initial.gate);
   const verifyFullAccess = (catalog: CatalogModel[]) => {
     const required = catalog.find(model => model.provider === route.provider)?.fullAccessWorkerMode;
@@ -355,10 +370,7 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
     if (typeof previousProvider === "string") route = { ...route, provider: previousProvider };
     if (initial.gate) {
       requireProvider(initial.gate, route.provider);
-      // Old inline create requests cannot be safely replayed with a deferred prompt.
-      if (parent !== initial.coordinator || receipt.agent.provider !== route.provider ||
-          (previousProvider !== undefined && typeof previousProvider !== "string") ||
-          receipt.agent.metadata[deferredPromptKey] !== true) throw new Error(providerDenied);
+      verifyWorker(receipt.agent);
     }
     if (initial.requireFullAccess || initial.gate) {
       const catalog = await readWorkerCatalog();
@@ -439,18 +451,16 @@ export async function dispatchWorker(paseo: Pick<Sdk, "agents" | "workspaces"> &
     await revalidate();
     if (receipt) {
       const live = (await paseo.agents.ref(sessionId).refresh())?.agent;
-      if (!live || live.id !== sessionId || live.archivedAt || live.internal || live.workspaceId !== target.id ||
-          live.provider !== route.provider || live.metadata?.[fingerprintKey] !== fingerprint ||
-          live.metadata?.[routeProviderKey] !== receipt.agent.metadata?.[routeProviderKey] ||
+      if (!live || live.metadata?.[routeProviderKey] !== receipt.agent.metadata?.[routeProviderKey] ||
           (modeId && live.currentModeId !== modeId)) throw new Error(providerDenied);
+      verifyWorker(live);
     }
   }
   verifyBeforeCreate?.();
-  const checkAccessPolicy = (agent?: { provider?: string; workspaceId?: string | null; metadata?: Record<string, unknown> }) => {
+  const checkAccessPolicy = (agent?: Agent) => {
     const current = scopeForProject();
     requireProvider(current.gate, route.provider);
-    if (current.gate && agent && (agent.provider !== route.provider || agent.workspaceId !== target.id ||
-        agent.metadata?.[fingerprintKey] !== fingerprint || agent.metadata?.[dispatchParentKey] !== parent)) throw new Error(providerDenied);
+    if (current.gate && agent) verifyWorker(agent);
     if (current.requireFullAccess !== initial.requireFullAccess)
       throw new Error("작업 권한 설정이 바뀌었습니다. 미리보기를 다시 확인해 주세요. / Worker permission settings changed. Preview the assignment again.");
   };
